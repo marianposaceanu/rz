@@ -58,7 +58,7 @@ pub fn running_sessions(
     home: &Path,
     warning_ttys: Option<&HashSet<String>>,
 ) -> Result<(Vec<AgentSession>, Vec<String>)> {
-    let output = command::run("ps", &["-axo", "pid=,ppid=,tty=,command="])?;
+    let output = command::run("ps", &["-axwwo", "pid=,ppid=,tty=,command="])?;
     let processes = parse_processes(&output);
     let codex_threads = codex_assignments(home, &processes, process_cwd);
     let mut pi_sessions = HashMap::new();
@@ -123,7 +123,34 @@ pub fn running_sessions(
             session.session_file = Some(tracked.session_file.clone());
         }
     }
+    warnings.extend(missing_codex_warnings(&processes, &sessions, warning_ttys));
     Ok((sessions, warnings))
+}
+
+fn missing_codex_warnings(
+    processes: &[Process],
+    sessions: &[AgentSession],
+    warning_ttys: Option<&HashSet<String>>,
+) -> Vec<String> {
+    let saved_ttys = sessions
+        .iter()
+        .filter(|session| session.agent == Agent::Codex)
+        .map(|session| session.tty.as_str())
+        .collect::<HashSet<_>>();
+    ghostty_attached(processes)
+        .into_iter()
+        .filter(|process| codex_process(&process.command))
+        .filter(|process| !saved_ttys.contains(process.tty.as_str()))
+        .filter(|process| warning_ttys.is_none_or(|ttys| ttys.contains(&process.tty)))
+        .map(|process| process.tty.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|tty| {
+            format!(
+                "Codex on {tty} was not saved: no active conversation could be identified. Finish startup prompts or resume a conversation, then save again."
+            )
+        })
+        .collect()
 }
 
 fn discover_sessions(
@@ -198,9 +225,11 @@ fn parse_processes(output: &str) -> Vec<Process> {
 }
 
 fn codex_process(command: &str) -> bool {
-    command.contains("/bin/codex")
-        && !command.contains("codex-code-mode-host")
-        && !command.starts_with("node ")
+    executable_named(command, "codex")
+        && !matches!(
+            command.split_whitespace().nth(1),
+            Some("exec" | "e" | "app-server" | "mcp-server" | "debug" | "login" | "logout")
+        )
 }
 
 fn amp_process(command: &str) -> bool {
@@ -325,6 +354,10 @@ struct CodexThread {
     originator: Option<String>,
     #[serde(default)]
     source: Option<String>,
+    /// Modification time of a writer lock currently open by Codex.
+    /// A daemon may retain locks briefly after the TUI disconnects.
+    #[serde(skip)]
+    writer_lock_at: Option<i64>,
 }
 
 impl CodexThread {
@@ -347,6 +380,13 @@ impl CodexThread {
     fn updated_since(&self, moment: i64) -> bool {
         self.updated_at
             .is_some_and(|updated_at| updated_at >= moment)
+    }
+
+    fn eligible_since(&self, moment: i64) -> bool {
+        self.updated_since(moment)
+            || self.writer_lock_at.is_some_and(|lock_at| {
+                lock_at >= moment.saturating_sub(CODEX_START_TOLERANCE_SECONDS)
+            })
     }
 }
 
@@ -401,7 +441,8 @@ fn codex_assignments(
     let Some(earliest) = codex.iter().map(|process| process.started_at).min() else {
         return HashMap::new();
     };
-    match load_codex_threads(home, earliest - CODEX_START_TOLERANCE_SECONDS) {
+    let live_locks = open_codex_writer_locks(home);
+    match load_codex_threads(home, earliest - CODEX_START_TOLERANCE_SECONDS, &live_locks) {
         Some(mut threads) => {
             threads.retain(|thread| !reserved.contains(&thread.id.to_lowercase()));
             assign_codex_threads(&codex, &threads)
@@ -417,17 +458,93 @@ fn codex_cd_argument(command: &str) -> Option<PathBuf> {
     (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
-fn load_codex_threads(home: &Path, updated_since: i64) -> Option<Vec<CodexThread>> {
+/// The shared Codex app server may own a conversation without the terminal
+/// process holding its rollout file open. Only consider locks open by Codex,
+/// not old lock files that happen to exist after a crash.
+fn open_codex_writer_locks(home: &Path) -> BTreeMap<String, i64> {
+    let Ok(directory) = home.join(".codex/thread-writer-locks").canonicalize() else {
+        return BTreeMap::new();
+    };
+    // lsof can return status 1 when a directory contains files nobody
+    // has open, even while stdout contains valid records for other files.
+    // Read those records rather than discarding the entire result.
+    let Ok(output) = std::process::Command::new("lsof")
+        .args(["-nP", "-a", "-c", "codex", "-Fn", "+d"])
+        .arg(&directory)
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    codex_writer_ids_from_lsof(&String::from_utf8_lossy(&output.stdout), &directory)
+        .into_iter()
+        .filter_map(|id| {
+            let modified = fs::metadata(directory.join(format!("{id}.lock")))
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?;
+            Some((id, i64::try_from(modified.as_secs()).ok()?))
+        })
+        .collect()
+}
+
+fn codex_writer_ids_from_lsof(output: &str, directory: &Path) -> BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let path = Path::new(line.strip_prefix('n')?);
+            if path.parent() != Some(directory) {
+                return None;
+            }
+            let id = path.file_name()?.to_str()?.strip_suffix(".lock")?;
+            UUID_PATTERN
+                .find(id)
+                .filter(|matched| matched.as_str() == id)
+                .map(|matched| matched.as_str().to_owned())
+        })
+        .collect()
+}
+
+fn load_codex_threads(
+    home: &Path,
+    updated_since: i64,
+    live_locks: &BTreeMap<String, i64>,
+) -> Option<Vec<CodexThread>> {
     let database = codex_state_database(home)?;
+    // A resumed, idle conversation may not have changed its updated_at timestamp
+    // since before this TUI process started. Include threads with open writer locks.
+    let live_filter = if live_locks.is_empty() {
+        String::new()
+    } else {
+        // Lock file names are checked against the UUID pattern above.
+        let ids = live_locks
+            .keys()
+            .map(|id| format!("'{id}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(" OR id IN ({ids})")
+    };
     let query = format!(
-        "SELECT id, cwd, created_at, updated_at, originator, source FROM threads WHERE archived = 0 AND updated_at >= {updated_since}"
+        "SELECT id, cwd, created_at, updated_at, originator, source FROM threads WHERE archived = 0 AND (updated_at >= {updated_since}{live_filter})"
     );
     let database = database.to_string_lossy();
     let output = command::try_run(
         "/usr/bin/sqlite3",
-        &["-readonly", "-json", database.as_ref(), query.as_str()],
+        &[
+            "-readonly",
+            "-json",
+            "-cmd",
+            ".timeout 1500",
+            database.as_ref(),
+            query.as_str(),
+        ],
     )?;
-    parse_codex_threads(&output)
+    let mut threads = parse_codex_threads(&output)?;
+    for thread in &mut threads {
+        thread.writer_lock_at = live_locks.get(&thread.id).copied();
+    }
+    Some(threads)
 }
 
 fn codex_state_database(home: &Path) -> Option<PathBuf> {
@@ -476,11 +593,20 @@ fn assign_codex_threads(
     let mut claims = Claims::default();
 
     for process in &processes {
+        // A thread created at startup can already have been replaced by
+        // /resume. Do not prefer that stale thread over a live one.
+        let has_live_thread = interactive.iter().any(|thread| {
+            claims.is_free(thread)
+                && thread.cwd() == process.cwd
+                && thread.writer_lock_at.is_some()
+                && thread.eligible_since(process.started_at)
+        });
         let fresh = interactive
             .iter()
             .filter(|thread| {
                 claims.is_free(thread)
                     && thread.cwd() == process.cwd
+                    && (!has_live_thread || thread.writer_lock_at.is_some())
                     && thread.created_at.is_some_and(|created_at| {
                         (created_at - process.started_at).abs() <= CODEX_START_TOLERANCE_SECONDS
                     })
@@ -505,11 +631,13 @@ fn assign_codex_threads(
             .filter(|thread| {
                 claims.is_free(thread)
                     && thread.cwd() == directory
-                    && thread.updated_since(earliest)
+                    && thread.eligible_since(earliest)
             })
             .copied()
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|thread| std::cmp::Reverse(thread.updated_at));
+        candidates.sort_by_key(|thread| {
+            std::cmp::Reverse((thread.writer_lock_at.is_some(), thread.updated_at))
+        });
         candidates.truncate(group.len());
         candidates.sort_by_key(|thread| thread.created_at);
         for (process, thread) in group.iter().zip(candidates) {
@@ -525,7 +653,7 @@ fn assign_codex_threads(
         let newest = interactive
             .iter()
             .filter(|thread| claims.is_free(thread) && thread.updated_since(process.started_at))
-            .max_by_key(|thread| thread.updated_at)
+            .max_by_key(|thread| (thread.writer_lock_at.is_some(), thread.updated_at))
             .copied();
         if let Some(thread) = newest {
             claims.claim(process.pid, thread, true);
@@ -597,11 +725,24 @@ pub fn assign_sessions(
     let mut assignments = HashMap::new();
     let mut remaining = sessions.to_vec();
 
-    for row in rows.iter().filter(|row| !row.tty.is_empty()) {
+    for (row, tty) in rows
+        .iter()
+        .filter_map(|row| row_tty(row).map(|tty| (row, tty)))
+    {
         let candidates = remaining
             .iter()
             .filter(|session| {
-                session.agent == Agent::Pi && session.tty == row.tty.trim_start_matches("/dev/")
+                session.tty == tty
+                    && (session.agent == Agent::Pi
+                        || (session.agent == Agent::Codex
+                            && (row.working_directory == session.cwd
+                                || title_names_directory(&row.terminal_name, &session.cwd)
+                                || (row.working_directory.as_os_str().is_empty()
+                                    && title_matches_cwd(
+                                        &row.terminal_name,
+                                        &session.cwd,
+                                        session.agent,
+                                    )))))
             })
             .collect::<Vec<_>>();
         if let [session] = candidates.as_slice() {
@@ -620,6 +761,7 @@ pub fn assign_sessions(
     for session in ordered {
         let candidate = rows.iter().find(|row| {
             !assignments.contains_key(&row.terminal_id)
+                && codex_tty_compatible(row, &session)
                 && row.working_directory == session.cwd
                 && agent_title(&row.terminal_name, &session.cwd, session.agent)
         });
@@ -650,10 +792,16 @@ pub fn assign_sessions(
             continue;
         }
         cwd_sessions.sort_by_key(|session| tty_number(&session.tty));
+        let matching_codex = cwd_sessions
+            .first()
+            .is_some_and(|session| session.agent == Agent::Codex);
         let candidates = rows
             .iter()
             .filter(|row| {
                 !assignments.contains_key(&row.terminal_id)
+                    // Codex panes with a known matching TTY were already
+                    // handled above. Never assign a different Codex to them.
+                    && (!matching_codex || row_tty(row).is_none())
                     && row.working_directory == cwd
                     && !shell_title(&row.terminal_name)
             })
@@ -682,6 +830,7 @@ pub fn assign_sessions(
             .iter()
             .filter(|row| {
                 !assignments.contains_key(&row.terminal_id)
+                    && codex_tty_compatible(row, &grouped[0])
                     && if row.working_directory.as_os_str().is_empty() {
                         title_matches_cwd(&row.terminal_name, &cwd, agent)
                     } else {
@@ -708,6 +857,7 @@ pub fn assign_sessions(
             .iter()
             .filter(|row| {
                 !assignments.contains_key(&row.terminal_id)
+                    && codex_tty_compatible(row, &session)
                     && row.working_directory.as_os_str().is_empty()
                     && stable_title(&row.terminal_name) == stable_title(previous_name)
             })
@@ -728,12 +878,13 @@ pub fn assign_sessions(
             .iter()
             .filter(|row| {
                 row.working_directory.as_os_str().is_empty()
+                    && codex_tty_compatible(row, session)
                     && title_matches_cwd(&row.terminal_name, &session.cwd, session.agent)
             })
             .collect::<Vec<_>>();
         let tty_matches = rows
             .iter()
-            .any(|row| row.tty.trim_start_matches("/dev/") == session.tty);
+            .any(|row| row_tty(row) == Some(session.tty.as_str()));
         if !warn_for_all_sessions && title_candidates.is_empty() && !tty_matches {
             continue;
         }
@@ -745,6 +896,11 @@ pub fn assign_sessions(
         });
         let reason = if session.agent == Agent::Pi {
             "Ghostty did not expose a unique matching TTY; Pi requires Ghostty terminal TTY support"
+        } else if session.agent == Agent::Codex
+            && !tty_matches
+            && rows.iter().any(|row| row_tty(row).is_some())
+        {
+            "Ghostty exposed no terminal with the matching TTY"
         } else if ambiguous_agents && exact_cwd_exists {
             "multiple agent types share this directory and terminal titles do not identify them"
         } else if title_candidates.len() > 1 {
@@ -763,6 +919,17 @@ pub fn assign_sessions(
     }
 
     (assignments, warnings)
+}
+
+/// Directory/title fallback is for Ghostty versions without a terminal TTY.
+/// A known but different TTY belongs to a different terminal.
+fn codex_tty_compatible(row: &CaptureRow, session: &AgentSession) -> bool {
+    session.agent != Agent::Codex || row_tty(row).is_none_or(|tty| tty == session.tty)
+}
+
+fn row_tty(row: &CaptureRow) -> Option<&str> {
+    let tty = row.tty.trim_start_matches("/dev/");
+    (!matches!(tty, "" | "??" | "missing value")).then_some(tty)
 }
 
 fn remove_session(sessions: &mut Vec<AgentSession>, key: &SessionKey) {
@@ -1003,6 +1170,7 @@ mod tests {
             updated_at: Some(updated_at),
             originator: Some("codex-tui".into()),
             source: Some(source.into()),
+            writer_lock_at: None,
         }
     }
 
@@ -1030,6 +1198,84 @@ mod tests {
             parse_elapsed_seconds("03-07:25:55"),
             Some(3 * 86_400 + 7 * 3_600 + 25 * 60 + 55)
         );
+    }
+
+    #[test]
+    fn only_accepts_thread_writer_lock_uuids_from_lsof() {
+        let dir = "/Users/me/.codex/thread-writer-locks";
+        let output = format!(
+            "p300\nf4\nn{dir}/{CODEX_ID}.lock\nf5\nn{dir}/{CODEX_ID}.lock\n\
+             n{dir}/.coordination.lock\nn{dir}/not-a-uuid.lock\n\
+             n{dir}/{CODEX_ID}.jsonl\nn/tmp/other/{CLAUDE_ID}.lock\n\
+             n{dir}/nested/{CLAUDE_ID}.lock"
+        );
+        assert_eq!(
+            codex_writer_ids_from_lsof(&output, Path::new(dir)),
+            BTreeSet::from([CODEX_ID.to_owned()])
+        );
+    }
+
+    #[test]
+    fn loads_idle_threads_with_open_writer_locks_from_the_state_database() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(".codex");
+        fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("state_5.sqlite");
+        let archived = "01a0263b-7c89-7367-9e24-c78e3c0daedc";
+        let sql = format!(
+            "CREATE TABLE threads (id TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, \
+             originator TEXT, source TEXT, archived INTEGER); \
+             INSERT INTO threads VALUES \
+             ('{CODEX_ID}', '/p', 100, 500, 'codex-tui', 'vscode', 0), \
+             ('recent', '/p', 100, 2000, 'codex-tui', 'cli', 0), \
+             ('stale', '/p', 100, 500, 'codex-tui', 'cli', 0), \
+             ('{archived}', '/p', 100, 500, 'codex-tui', 'cli', 1);"
+        );
+        command::run("/usr/bin/sqlite3", &[database.to_str().unwrap(), &sql]).unwrap();
+        let locks = BTreeMap::from([(CODEX_ID.to_owned(), 1005), (archived.to_owned(), 1005)]);
+        let threads = load_codex_threads(temp.path(), 1000, &locks).unwrap();
+        assert_eq!(threads.len(), 2);
+        let idle = threads.iter().find(|thread| thread.id == CODEX_ID).unwrap();
+        assert_eq!(idle.writer_lock_at, Some(1005));
+        let recent = threads.iter().find(|thread| thread.id == "recent").unwrap();
+        assert_eq!(recent.writer_lock_at, None);
+    }
+
+    #[test]
+    fn prefers_the_currently_resumed_thread_to_the_stale_startup_thread() {
+        let mut resumed = thread("resumed", "/p", 100, 500, "vscode");
+        resumed.writer_lock_at = Some(1_500);
+        let threads = [
+            thread("stale-startup", "/p", 1_002, 1_400, "vscode"),
+            resumed,
+        ];
+        let assigned = assign_codex_threads(&[process(1, "/p", 1_000)], &threads);
+        assert_eq!(assigned.get(&1).map(|m| m.id.as_str()), Some("resumed"));
+    }
+
+    #[test]
+    fn pairs_idle_resumed_and_live_fresh_threads_in_one_directory() {
+        let mut resumed = thread("resumed", "/p", 100, 500, "vscode");
+        resumed.writer_lock_at = Some(1_500);
+        let mut fresh = thread("fresh", "/p", 2_002, 2_100, "vscode");
+        fresh.writer_lock_at = Some(2_002);
+        let threads = [
+            thread("stale-startup", "/p", 1_002, 1_400, "vscode"),
+            resumed,
+            fresh,
+        ];
+        let processes = [process(1, "/p", 1_000), process(2, "/p", 2_000)];
+        let assigned = assign_codex_threads(&processes, &threads);
+        assert_eq!(assigned.get(&1).map(|m| m.id.as_str()), Some("resumed"));
+        assert_eq!(assigned.get(&2).map(|m| m.id.as_str()), Some("fresh"));
+    }
+
+    #[test]
+    fn does_not_resume_a_stale_daemon_lock_from_before_the_process_started() {
+        let mut stale = thread("stale", "/p", 100, 500, "cli");
+        stale.writer_lock_at = Some(600);
+        let assigned = assign_codex_threads(&[process(1, "/p", 1_000)], &[stale]);
+        assert!(assigned.is_empty());
     }
 
     #[test]
@@ -1172,6 +1418,50 @@ mod tests {
     }
 
     #[test]
+    fn matches_codex_sessions_by_tty_instead_of_tab_order() {
+        let temp = TempDir::new().unwrap();
+        let mut first = row("first", "project", "/tmp/project");
+        first.tty = "/dev/ttys002".into();
+        let mut second = row("second", "project", "/tmp/project");
+        second.tty = "/dev/ttys001".into();
+        let sessions = [
+            session(Agent::Codex, "ttys001", "/tmp/project", "one"),
+            session(Agent::Codex, "ttys002", "/tmp/project", "two"),
+        ];
+        let (assigned, warnings) = assign_sessions(&[first, second], &sessions, temp.path(), true);
+        assert!(warnings.is_empty());
+        assert_eq!(assigned["first"].session_id, "two");
+        assert_eq!(assigned["second"].session_id, "one");
+    }
+
+    #[test]
+    fn does_not_attach_codex_from_another_window_to_a_pane_with_a_different_tty() {
+        let temp = TempDir::new().unwrap();
+        let mut pane = row("other", "project", "/tmp/project");
+        pane.tty = "/dev/ttys002".into();
+        let sessions = [session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID)];
+        let (assigned, warnings) = assign_sessions(&[pane], &sessions, temp.path(), false);
+        assert!(assigned.is_empty());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn still_requires_directory_evidence_for_a_cross_directory_codex_match() {
+        let temp = TempDir::new().unwrap();
+        let mut pane = row("pane", "other", "/tmp/other");
+        pane.tty = "/dev/ttys001".into();
+        let sessions = [session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID)];
+        let (assigned, warnings) =
+            assign_sessions(std::slice::from_ref(&pane), &sessions, temp.path(), true);
+        assert!(assigned.is_empty());
+        assert_eq!(warnings.len(), 1);
+        pane.terminal_name = "project".into();
+        let (assigned, warnings) = assign_sessions(&[pane], &sessions, temp.path(), true);
+        assert_eq!(assigned["pane"].session_id, CODEX_ID);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
     fn discovers_interactive_pi_but_not_rpc_or_background_pi() {
         let ps = "100 1 ?? /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
                   200 100 ttys001 /bin/zsh -l\n\
@@ -1224,6 +1514,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Agent::Amp, Agent::Claude, Agent::Codex]
         );
+    }
+
+    #[test]
+    fn detects_native_codex_with_restore_flags_and_ignores_noninteractive_helpers() {
+        let command = format!(
+            "/opt/homebrew/bin/codex -c check_for_update_on_startup=false resume {CODEX_ID}"
+        );
+        assert!(codex_process(&command));
+        assert!(CODEX_RESUME_PATTERN.is_match(&command));
+        assert!(codex_process("codex"));
+        assert!(!codex_process("node /opt/homebrew/bin/codex"));
+        assert!(!codex_process("/opt/homebrew/bin/codex-code-mode-host"));
+        assert!(!codex_process("/opt/homebrew/bin/codex app-server"));
+        assert!(!codex_process("/opt/homebrew/bin/codex exec"));
+    }
+
+    #[test]
+    fn warns_for_visible_codex_processes_when_no_session_was_found() {
+        let processes = parse_processes(
+            "100 1 ?? /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
+             200 100 ttys001 /bin/zsh -l\n\
+             300 200 ttys001 /opt/homebrew/bin/codex\n\
+             400 100 ttys002 codex\n\
+             500 100 ttys003 codex exec\n\
+             600 100 ?? codex app-server daemon\n\
+             700 1 ttys004 codex",
+        );
+        let sessions = [session(Agent::Codex, "ttys001", "/p", CODEX_ID)];
+        let warnings = missing_codex_warnings(&processes, &sessions, None);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ttys002"));
+        assert!(warnings[0].contains("no active conversation"));
+        let scope = HashSet::from(["ttys001".to_owned()]);
+        assert!(missing_codex_warnings(&processes, &sessions, Some(&scope)).is_empty());
     }
 
     #[test]

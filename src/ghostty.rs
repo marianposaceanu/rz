@@ -608,7 +608,10 @@ fn restore_command(
             commands.push(match session.agent {
                 Agent::Amp => format!("exec {binary} threads continue {id}"),
                 Agent::Claude => format!("exec {binary} --resume {id}"),
-                Agent::Codex => format!("exec {binary} resume {id}"),
+                // Skip the interactive update popup during workspace restoration only.
+                Agent::Codex => {
+                    format!("exec {binary} -c check_for_update_on_startup=false resume {id}")
+                }
                 Agent::Pi => match terminal.pi_session_file.as_deref() {
                     Some(file) => {
                         let file = shell_quote(file);
@@ -814,6 +817,39 @@ mod tests {
         );
         assert!(command.contains("Amp thread already running"));
         assert!(!command.contains("amp threads continue"));
+        assert_eq!(duplicates.len(), 1);
+    }
+
+    #[test]
+    fn restores_codex_without_the_startup_update_prompt() {
+        let mut terminal = terminal();
+        terminal.amp_thread_id = None;
+        let id = "019f7eb7-dc72-75b3-b042-91599cdd90ac";
+        terminal.codex_session_id = Some(id.into());
+        let mut duplicates = Vec::new();
+        let command = restore_command(
+            &terminal,
+            Path::new("/tmp/state"),
+            &HashSet::new(),
+            &mut duplicates,
+            Path::new("/Users/me/project"),
+            None,
+        );
+        assert!(command.contains(" -c check_for_update_on_startup=false resume "));
+        assert!(command.contains(id));
+        assert!(duplicates.is_empty());
+
+        let running = HashSet::from([terminal.session().unwrap().key()]);
+        let command = restore_command(
+            &terminal,
+            Path::new("/tmp/state"),
+            &running,
+            &mut duplicates,
+            Path::new("/Users/me/project"),
+            None,
+        );
+        assert!(command.contains("Codex session already running"));
+        assert!(!command.contains("check_for_update_on_startup"));
         assert_eq!(duplicates.len(), 1);
     }
 

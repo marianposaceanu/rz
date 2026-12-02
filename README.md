@@ -134,10 +134,14 @@ When a terminal is running Codex, [Amp](https://ampcode.com/), Claude Code, or [
 thread, `claude --resume` for a Claude Code session, and `pi --session` with the
 exact saved session file for Pi. If the same session is
 still running during an additive restore, `rz` opens a plain shell instead of
-starting a duplicate.
+starting a duplicate. Restored Codex sessions skip the startup update prompt
+for that invocation, without changing the user's Codex configuration.
 
 Only interactive terminal CLIs are detected. Codex conversations are looked up in
-`~/.codex/state_*.sqlite` and matched to the running TUIs as a set: a thread
+`~/.codex/state_*.sqlite` and matched to the running TUIs as a set. Recent Codex
+versions keep thread writer locks open in the shared app server; `rz` prefers
+these live threads over stale startup conversations and can identify an idle
+resumed thread even before its next message. Otherwise it looks for a thread
 created when the process started, then per directory in start order against the
 most recently updated threads, then, for a session resumed from another
 directory, the newest thread touched since the process started, which is only
@@ -146,7 +150,8 @@ attached to a terminal whose title is that thread's directory name. Subagent and
 <id>`) is reserved for that process, and `-C` is honoured. The older open rollout
 file remains a fallback. Claude Code sessions come from
 `~/.claude/sessions/<pid>.json`; background sessions and sessions started by an
-IDE or the SDK are ignored.
+IDE or the SDK are ignored. On Ghostty versions that expose the terminal TTY,
+Codex panes are matched by TTY before directory/title fallback.
 
 ### Pi sessions
 
@@ -182,8 +187,9 @@ splits. Scrollback is replayed as text,
 not as a running process. `rz` can resume detected Codex conversations, Amp
 threads, Claude Code sessions, and tracked Pi sessions, but it cannot reconstruct
 arbitrary programs. A Codex conversation resumed through the picker is only
-recognised once it has received a message, and when several conversations in
-one directory are active at the same time none of them is guessed.
+recognised once it has either acquired a live writer lock or received a message.
+Codex matching is still heuristic when several conversations share a directory.
+If a running Codex terminal cannot be identified, the snapshot includes a warning.
 
 ## Development
 

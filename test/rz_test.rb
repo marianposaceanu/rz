@@ -37,7 +37,7 @@ class RzTest < Minitest::Test
     executable("ps", <<~'SH')
       case "$*" in
         -axwwo*) /bin/cat "$HOME/jobs" ;;
-        *etime=*) echo '00:01' ;;
+        *etime=*) echo "${TEST_ELAPSED:-00:01}" ;;
         *lstart=*) /bin/cat "$HOME/owner" ;;
         *command=*) exec /bin/ps "$@" ;;
         *) exit 99 ;;
@@ -265,7 +265,10 @@ class RzTest < Minitest::Test
     PS
     capture(row(1), row(2, tty: 3, title: "project dir"), row(3, tty: 4, title: "elsewhere"))
     write(".codex/state_9.sqlite", "ignore this older database")
+    # The other-directory resume must be newer than the running process, even on a slow host.
+    @env["TEST_ELAPSED"] = "01:00"
     now = Time.now.to_i
+    started_at = now - 60
     lock = write(".codex/thread-writer-locks/#{IDS[1]}.lock", "")
     executable("lsof", <<~SH)
       case "$*" in
@@ -276,7 +279,7 @@ class RzTest < Minitest::Test
     codex_threads <<~SQL
       ('#{IDS[0]}','/tmp',#{now},#{now},'codex-tui','cli',0),
       ('#{IDS[1]}','/tmp',1,1,'codex-tui','cli',0),
-      ('#{IDS[2]}','/tmp/project dir',#{now},#{now},'codex-tui','cli',0),
+      ('#{IDS[2]}','/tmp/project dir',#{started_at},#{now},'codex-tui','cli',0),
       ('#{IDS[3]}','/elsewhere',2,#{now},'codex-tui','cli',0),
       ('#{IDS[4]}','/tmp',#{now},#{now},'codex-tui','exec',0),
       ('#{IDS[5]}','/tmp',#{now},#{now},'codex-tui','{}',0);

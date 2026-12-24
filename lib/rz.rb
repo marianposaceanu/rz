@@ -27,7 +27,8 @@ class RZ
     @home = ENV.fetch("HOME")
     state_dir = ENV.fetch("RZ_STATE_DIR", File.join(@home, ".local/state/ghostty-rz"))
     root = File.expand_path(state_dir)
-    @snapshots = File.join(root, "snapshots")
+    @store = SnapshotStore.new(File.join(root, "snapshots"))
+    @printer = SnapshotPrinter.new(@store)
     @watchers = File.join(root, "watchers")
     @executable = File.realpath(RZ::Native.rz_executable)
     @print_applescript = ENV.fetch("RZ_PRINT_APPLESCRIPT", "") == "1"
@@ -60,7 +61,7 @@ class RZ
     when "version"
       puts "rz #{VERSION}"
     when "list"
-      list(options.snapshot_number)
+      @printer.list(options.snapshot_number)
     when "clean"
       clean(options.cleanup_age, dry_run: options.flag?("dry-run"))
     when "install-pi-extension"
@@ -98,13 +99,13 @@ class RZ
   end
 
   def restore(selector, dry_run:, keep_existing:)
-    snapshot = resolve(selector)
-    validate_snapshot(snapshot)
-    return preview(snapshot, keep_existing: keep_existing) if dry_run
+    snapshot = @store.resolve(selector)
+    snapshot.validate!
+    return @printer.preview(snapshot, keep_existing: keep_existing) if dry_run
 
     running = keep_existing ? @sessions.discover(@ghostty.terminal_ttys) : []
     plan = RestorePlan.new(
-      snapshot["path"],
+      snapshot.path,
       executable: @executable,
       home: @home,
       keep_existing: keep_existing,
@@ -114,19 +115,14 @@ class RZ
     return puts(script) if @print_applescript
 
     output = @ghostty.execute(script)
-    status = if keep_existing
-               "Restored into new Ghostty window(s); existing windows kept"
-             else
-               "Restored; previous Ghostty window(s) scheduled to close"
-             end
-    lines = [
-      label("SNAPSHOT", snapshot["id"]),
-      label("LAYOUT", layout_summary(snapshot)),
-      label("STATUS", status)
-    ]
-    plan.duplicates.uniq.each { |text| lines << label("WARNING", text) }
-    lines << label("WARNING", output) unless output.empty?
-    box("WORKSPACE RESTORED", lines)
+    warnings = plan.duplicates.uniq
+    warnings << output unless output.empty?
+    @printer.restored(snapshot, keep_existing: keep_existing, warnings: warnings)
+  end
+
+  def clean(seconds, dry_run:)
+    result = @store.clean(seconds, dry_run: dry_run)
+    @printer.cleaned(result, seconds, dry_run: dry_run)
   end
 end
 
@@ -135,8 +131,9 @@ require_relative "rz/shell"
 require_relative "rz/atomic_file"
 require_relative "rz/options"
 require_relative "rz/ghostty"
-require_relative "store"
-require_relative "summary"
+require_relative "rz/snapshot"
+require_relative "rz/snapshot_store"
+require_relative "rz/snapshot_printer"
 require_relative "rz/process_table"
 require_relative "rz/pi_tracker"
 require_relative "rz/codex_threads"

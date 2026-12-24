@@ -24,7 +24,7 @@ class RZ::RestorePlan
 
   def build(snapshot)
     @lines << "set rzExistingWindowIds to id of every window" if @ready
-    snapshot["windows"].each_with_index do |window, offset|
+    snapshot.windows.each_with_index do |window, offset|
       window_var = "rzWindow#{offset + 1}"
       selected = ""
       splits = []

@@ -104,7 +104,7 @@ class RZ
     windows = rows.group_by { |row| row["window_index"] }
     snapshot["windows"] = windows.values.map { |group| capture_window(group, assignments, warnings) }
     snapshot["warnings"] = warnings
-    snapshot["tabs_count"] = tabs(snapshot).size
+    snapshot["tabs_count"] = snapshot["windows"].sum { |item| item["tabs"].size }
     snapshot["terminals_count"] = rows.size
     record_sessions(snapshot, window ? assignments.values : sessions)
   end
@@ -123,11 +123,9 @@ class RZ
     window = current_window ? @ghostty.front_window_id : window_id
     timestamp = Time.now.strftime("%Y%m%d-%H%M%S")
     id = "#{name}_#{timestamp}"
-    path = File.join(@snapshots, id)
-    raise "snapshot already exists: #{id}" if File.exist?(path)
 
     snapshot = {
-      "version" => SNAPSHOT_VERSION,
+      "version" => Snapshot::VERSION,
       "id" => id,
       "name" => name,
       "timestamp" => timestamp,
@@ -137,9 +135,8 @@ class RZ
       "scope" => window ? { "type" => "window", "window_id" => window } : { "type" => "all_windows" },
       "limitations" => snapshot_limitations(scrollback: scrollback)
     }
-    publish_snapshot(snapshot, window, path)
-    snapshot["path"] = path
-    saved(snapshot)
+    saved = @store.publish(snapshot) { |staging| capture_windows(snapshot, window, staging) }
+    @printer.saved(saved)
   end
 
   def snapshot_limitations(scrollback:)
@@ -153,33 +150,5 @@ class RZ
       history,
       "Only Codex, Amp, Claude, and Pi sessions are resumed; arbitrary child processes are not reconstructible."
     ]
-  end
-
-  def publish_snapshot(snapshot, window, path)
-    FileUtils.mkdir_p(@snapshots)
-    staging = File.join(@snapshots, ".rz-#{SecureRandom.hex(12)}")
-    Dir.mkdir(staging, 0700)
-    begin
-      Dir.mkdir(File.join(staging, "scrollback"))
-      capture_windows(snapshot, window, staging)
-      snapshot["saved_at"] = Time.now.iso8601(6)
-      AtomicFile.write(File.join(staging, "state.json"), JSON.pretty_generate(snapshot))
-      File.rename(staging, path)
-    ensure
-      FileUtils.remove_entry(staging) if File.directory?(staging)
-    end
-  end
-
-  def saved(snapshot)
-    lines = [label("SNAPSHOT", snapshot["id"])] + summary(snapshot) + [storage_line(entries.size), ""]
-    snapshot["windows"].each do |window|
-      window["tabs"].each do |tab|
-        terms = tab["terminals"]
-        lines << label("TAB #{window["index"]}.#{tab["index"]}", title(tab))
-        sessions = session_summary(terms, include_empty: false)
-        lines << label("", "#{count(terms.size, "pane")}#{layout_suffix(tab)} | #{sessions}")
-      end
-    end
-    box("WORKSPACE SAVED", lines + ["", label("LOCATION", snapshot["path"])] + warnings(snapshot))
   end
 end

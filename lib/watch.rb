@@ -198,7 +198,7 @@ class RZ
     now = Time.now
     if success
       state["last_success_at"] = now.iso8601(6)
-      state["last_snapshot_id"] = resolve(name)["id"]
+      state["last_snapshot_id"] = @store.resolve(name).id
     else
       state["last_error"] = "save failed at #{now.iso8601(6)}; see watcher log"
     end

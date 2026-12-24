@@ -1,7 +1,7 @@
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use anyhow::{Result, bail};
-use clap::{ArgGroup, Parser, error::ErrorKind};
+use clap::{ArgGroup, CommandFactory, Parser, error::ErrorKind};
 
 pub const MINIMUM_WATCH_INTERVAL: u64 = 10;
 
@@ -9,16 +9,13 @@ pub const MINIMUM_WATCH_INTERVAL: u64 = 10;
 #[command(name = "rz", version, about, no_binary_name = true)]
 #[command(group(ArgGroup::new("action").args([
     "save", "watch", "watch_status", "watch_stop", "clean", "list",
-    "install_pi_extension", "replay_scrollback", "watch_worker", "ui",
+    "install_pi_extension", "replay_scrollback", "watch_worker",
 ])))]
 #[command(group(ArgGroup::new("restore_options").args([
     "restore", "session", "keep_existing", "dry_run",
 ]).multiple(true).conflicts_with("action")))]
 #[command(group(ArgGroup::new("window_action").args(["save", "watch"])))]
 struct Cli {
-    /// Open the interactive workspace and storage manager
-    #[arg(long)]
-    ui: bool,
     /// Restore directly, using the newest snapshot unless --session is set
     #[arg(long)]
     restore: bool,
@@ -74,7 +71,6 @@ struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Ui,
     Save(SaveOptions),
     Restore(RestoreOptions),
     List(Option<usize>),
@@ -141,9 +137,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
         }
         Err(error) => return Err(error.into()),
     };
-    Ok(if cli.ui {
-        Command::Ui
-    } else if let Some(name) = cli.save {
+    Ok(if let Some(name) = cli.save {
         Command::Save(SaveOptions {
             name,
             capture_scrollback: !cli.no_scrollback,
@@ -194,7 +188,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
             close_existing: !cli.keep_existing,
         })
     } else {
-        Command::Ui
+        Command::Print(Cli::command().render_help().to_string())
     })
 }
 
@@ -234,7 +228,7 @@ fn parse_interval(value: &str) -> Result<u64> {
     parse_duration(value, MINIMUM_WATCH_INTERVAL)
 }
 
-pub(crate) fn parse_age(value: &str) -> Result<u64> {
+fn parse_age(value: &str) -> Result<u64> {
     parse_duration(value, 1)
 }
 
@@ -341,9 +335,10 @@ mod tests {
     }
 
     #[test]
-    fn opens_manager_by_default_and_keeps_direct_restore_explicit() {
-        assert_eq!(parse(strings(&[])).unwrap(), Command::Ui);
-        assert_eq!(parse(strings(&["--ui"])).unwrap(), Command::Ui);
+    fn shows_help_by_default_and_keeps_direct_restore_explicit() {
+        let help = parse(strings(&["--help"])).unwrap();
+        assert_eq!(parse(strings(&[])).unwrap(), help);
+        assert!(parse(strings(&["--ui"])).is_err());
         assert_eq!(
             parse(strings(&["--restore"])).unwrap(),
             Command::Restore(RestoreOptions {
@@ -386,7 +381,6 @@ mod tests {
             vec!["--no-scrollback"],
             vec!["--every", "15m"],
             vec!["--current-window"],
-            vec!["--ui", "--session", "work"],
             vec!["--ui", "--restore"],
             vec!["--restore", "--save", "work"],
             vec!["--watch", "work"],

@@ -20,7 +20,6 @@ use crate::{
     model::{Agent, AgentSession, CaptureRow, SNAPSHOT_VERSION, Scope, Snapshot},
     pi, storage,
     store::{SnapshotEntry, SnapshotStore},
-    tui,
     ui::{self, display_time},
 };
 
@@ -30,7 +29,7 @@ static NAME_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 
 #[derive(Debug, Clone)]
 pub struct App {
-    pub(crate) home: PathBuf,
+    home: PathBuf,
     pub(crate) snapshots: SnapshotStore,
     pub(crate) watchers_dir: PathBuf,
     capture_script: PathBuf,
@@ -56,7 +55,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(root: &Path) -> Self {
+    fn for_test(root: &Path) -> Self {
         Self {
             home: root.join("home"),
             snapshots: SnapshotStore {
@@ -69,7 +68,6 @@ impl App {
 
     pub fn run(&self, args: impl IntoIterator<Item = OsString>) -> Result<()> {
         match cli::parse(args)? {
-            Command::Ui => tui::run(self),
             Command::Save(options) => self.save(options),
             Command::Restore(options) => self.restore(options),
             Command::List(number) => self.list(number),
@@ -107,12 +105,7 @@ impl App {
         ui::print_error(error);
     }
 
-    pub(crate) fn save(&self, options: SaveOptions) -> Result<()> {
-        let entry = self.save_snapshot(options)?;
-        self.print_saved(&entry)
-    }
-
-    pub(crate) fn save_snapshot(&self, options: SaveOptions) -> Result<SnapshotEntry> {
+    fn save(&self, options: SaveOptions) -> Result<()> {
         validate_name(&options.name)?;
         let ghostty_version = ghostty::ensure_running()?;
         let window_id = match options.window_id {
@@ -163,12 +156,10 @@ impl App {
         snapshot.saved_at = Local::now().to_rfc3339();
         storage::write_json(&staging.path().join("state.json"), &snapshot)?;
         fs::rename(staging.path(), &final_dir)?;
-        Ok(SnapshotEntry::saved(final_dir, snapshot))
+        self.print_saved(&snapshot, &final_dir)
     }
 
-    fn print_saved(&self, entry: &SnapshotEntry) -> Result<()> {
-        let snapshot = entry.snapshot()?;
-        let final_dir = &entry.path;
+    fn print_saved(&self, snapshot: &Snapshot, final_dir: &Path) -> Result<()> {
         let mut lines = vec![
             ui::labeled("SNAPSHOT", &snapshot.id),
             ui::labeled(
@@ -206,7 +197,7 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn restore(&self, options: RestoreOptions) -> Result<()> {
+    fn restore(&self, options: RestoreOptions) -> Result<()> {
         let entry = self.snapshots.resolve(options.selector.as_deref())?;
         let snapshot_dir = &entry.path;
         let snapshot = entry.snapshot()?;

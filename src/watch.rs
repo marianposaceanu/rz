@@ -40,8 +40,7 @@ impl App {
         }
         fs::create_dir_all(&self.watchers_dir)?;
         let state_path = self.watch_state_path(owner_pid);
-        if read_watch_state(&state_path).is_some_and(|state| watcher_alive(&state)) {
-            let state = read_watch_state(&state_path).expect("watch state exists");
+        if let Some(state) = read_watch_state(&state_path).filter(watcher_alive) {
             bail!(
                 "this shell already owns watcher {:?}; run rz --watch-status",
                 state.name
@@ -49,9 +48,9 @@ impl App {
         }
         let _ = fs::remove_file(&state_path);
 
-        let window_id = match options.scope {
-            WatchScope::CurrentWindow => Some(ghostty::current_window_id()?),
-            WatchScope::AllWindows => None,
+        let (scope, window_id) = match options.scope {
+            WatchScope::CurrentWindow => ("current-window", Some(ghostty::current_window_id()?)),
+            WatchScope::AllWindows => ("all-windows", None),
         };
         let token = random_hex(16)?;
         let log_path = self.watchers_dir.join(format!("shell-{owner_pid}.log"));
@@ -59,51 +58,44 @@ impl App {
             .create(true)
             .append(true)
             .open(&log_path)?;
-        let executable = std::env::current_exe()?;
-        let scope = match options.scope {
-            WatchScope::CurrentWindow => "current-window",
-            WatchScope::AllWindows => "all-windows",
-        };
-        let worker_arguments = [
-            "--watch-worker".to_owned(),
-            token.clone(),
-            options.name.clone(),
-            options.interval_seconds.to_string(),
-            owner_pid.to_string(),
-            owner_started_at.clone(),
-            scope.to_owned(),
-            window_id.clone().unwrap_or_else(|| "-".into()),
-            state_path.to_string_lossy().into_owned(),
-        ];
-        let mut worker = Command::new(executable)
-            .args(worker_arguments)
+        let mut worker = Command::new(std::env::current_exe()?)
+            .args([
+                "--watch-worker",
+                &token,
+                &options.name,
+                &options.interval_seconds.to_string(),
+                &owner_pid.to_string(),
+                &owner_started_at,
+                scope,
+                window_id.as_deref().unwrap_or("-"),
+                &state_path.to_string_lossy(),
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .process_group(0)
             .spawn()
             .context("failed to start snapshot watcher")?;
-        let worker_pid = worker.id();
 
         let state = WatchState {
             version: 1,
             token,
-            name: options.name.clone(),
+            name: options.name,
             interval_seconds: options.interval_seconds,
             scope: scope.into(),
-            window_id: window_id.clone(),
+            window_id,
             owner_pid,
             owner_started_at,
-            worker_pid,
+            worker_pid: worker.id(),
             started_at: Local::now().to_rfc3339(),
-            log_path: log_path.clone(),
+            log_path,
             last_attempt_at: None,
             last_success_at: None,
             last_snapshot_id: None,
             next_attempt_at: None,
             last_error: None,
         };
-        if let Err(error) = write_watch_state(&state_path, &state) {
+        if let Err(error) = storage::write_json(&state_path, &state) {
             let _ = worker.kill();
             return Err(error);
         }
@@ -112,11 +104,11 @@ impl App {
         ui::print_box(
             "WATCHER STARTED",
             &[
-                ui::labeled("NAME", &options.name),
-                ui::labeled("EVERY", display_interval(options.interval_seconds)),
+                ui::labeled("NAME", &state.name),
+                ui::labeled("EVERY", display_interval(state.interval_seconds)),
                 ui::labeled(
                     "SCOPE",
-                    window_id.map_or_else(
+                    state.window_id.as_ref().map_or_else(
                         || "all Ghostty windows".into(),
                         |id| format!("bound to Ghostty window {id}"),
                     ),
@@ -126,7 +118,7 @@ impl App {
                     "OWNER",
                     format!("shell PID {owner_pid}; watcher stops when this shell exits"),
                 ),
-                ui::labeled("LOG", log_path.to_string_lossy()),
+                ui::labeled("LOG", state.log_path.to_string_lossy()),
             ],
         );
         Ok(())
@@ -141,6 +133,11 @@ impl App {
                 &["No active watcher belongs to this shell.".into()],
             );
             return Ok(());
+        };
+        let time = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map_or_else(|| "pending".into(), display_time)
         };
         ui::print_box(
             "WATCHER STATUS",
@@ -157,26 +154,12 @@ impl App {
                 ),
                 ui::labeled("WORKER", format!("PID {}", state.worker_pid)),
                 ui::labeled("STARTED", display_time(&state.started_at)),
-                ui::labeled(
-                    "LAST SAVE",
-                    state
-                        .last_success_at
-                        .as_deref()
-                        .map(display_time)
-                        .unwrap_or_else(|| "pending".into()),
-                ),
+                ui::labeled("LAST SAVE", time(&state.last_success_at)),
                 ui::labeled(
                     "SNAPSHOT",
                     state.last_snapshot_id.as_deref().unwrap_or("pending"),
                 ),
-                ui::labeled(
-                    "NEXT SAVE",
-                    state
-                        .next_attempt_at
-                        .as_deref()
-                        .map(display_time)
-                        .unwrap_or_else(|| "pending".into()),
-                ),
+                ui::labeled("NEXT SAVE", time(&state.next_attempt_at)),
                 ui::labeled("LAST ERROR", state.last_error.as_deref().unwrap_or("none")),
                 ui::labeled("LOG", state.log_path.to_string_lossy()),
             ],
@@ -289,12 +272,7 @@ impl App {
                     (completed + Duration::seconds(options.interval_seconds as i64)).to_rfc3339(),
                 );
             })?;
-            if !wait_for_interval(
-                options.interval_seconds,
-                options.owner_pid,
-                &options.owner_started_at,
-                &stop_requested,
-            ) {
+            if !wait_for_interval(options, &stop_requested) {
                 break;
             }
         }
@@ -310,10 +288,6 @@ fn read_watch_state(path: &Path) -> Option<WatchState> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
-fn write_watch_state(path: &Path, state: &WatchState) -> Result<()> {
-    storage::write_json(path, state)
-}
-
 fn update_watch_state(
     path: &Path,
     token: &str,
@@ -323,7 +297,7 @@ fn update_watch_state(
         return Ok(());
     };
     update(&mut state);
-    write_watch_state(path, &state)
+    storage::write_json(path, &state)
 }
 
 fn remove_watch_state(path: &Path, token: &str) {
@@ -356,15 +330,12 @@ fn process_command(pid: u32) -> String {
     command::try_run("ps", &["-ww", "-p", &pid.to_string(), "-o", "command="]).unwrap_or_default()
 }
 
-fn wait_for_interval(
-    seconds: u64,
-    owner_pid: u32,
-    owner_started_at: &str,
-    stop_requested: &AtomicBool,
-) -> bool {
-    let deadline = Instant::now() + StdDuration::from_secs(seconds);
+fn wait_for_interval(options: &WorkerOptions, stop_requested: &AtomicBool) -> bool {
+    let deadline = Instant::now() + StdDuration::from_secs(options.interval_seconds);
     loop {
-        if stop_requested.load(Ordering::Relaxed) || !owner_alive(owner_pid, owner_started_at) {
+        if stop_requested.load(Ordering::Relaxed)
+            || !owner_alive(options.owner_pid, &options.owner_started_at)
+        {
             return false;
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -416,7 +387,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("watch.json");
         let state = state(temp.path());
-        write_watch_state(&path, &state).unwrap();
+        storage::write_json(&path, &state).unwrap();
         update_watch_state(&path, &state.token, |state| {
             state.last_snapshot_id = Some("backup_1".into());
         })

@@ -1,60 +1,49 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::Local;
 
 use crate::{
     command,
-    layout::{Layout, Rect},
+    layout::Layout,
     model::{
-        Agent, AgentSession, CaptureRow, Position, SNAPSHOT_VERSION, Scope, SessionKey, Size,
-        Snapshot, Tab, Terminal, Window,
+        Agent, AgentSession, CaptureRow, Position, SessionRef, Size, Snapshot, Tab, Terminal,
+        Window,
     },
 };
 
 const SPLIT_GEOMETRY: &str = include_str!("../libexec/split-geometry.applescript");
 
-const CAPTURE_HEADER: [&str; 22] = [
-    "window_index",
-    "window_id",
-    "window_name",
-    "window_x",
-    "window_y",
-    "window_width",
-    "window_height",
-    "tab_index",
-    "tab_id",
-    "tab_name",
-    "tab_selected",
-    "terminal_index",
-    "terminal_id",
-    "terminal_name",
-    "terminal_focused",
-    "working_directory",
-    "scrollback_path",
-    "tty",
-    "pane_x",
-    "pane_y",
-    "pane_width",
-    "pane_height",
-];
-
-pub fn ensure_running() -> Result<()> {
-    version()
-        .map(|_| ())
-        .map_err(|_| anyhow::anyhow!("Ghostty must be running to save a snapshot"))
-}
-
-pub fn version() -> Result<String> {
+pub fn ensure_running() -> Result<String> {
     command::run(
         "osascript",
-        &["-e", "tell application \"Ghostty\" to get version"],
+        &["-e", r#"tell application "Ghostty" to get version"#],
     )
+    .map_err(|_| anyhow::anyhow!("Ghostty must be running to save a snapshot"))
+}
+
+pub fn terminal_ttys() -> Result<HashSet<String>> {
+    let ttys = command::run(
+        "osascript",
+        &[
+            "-e",
+            r#"tell application "Ghostty" to get tty of every terminal"#,
+        ],
+    )?;
+    if ttys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    ttys.split(", ")
+        .map(|tty| {
+            tty.strip_prefix("/dev/").map(str::to_owned).context(
+                "Ghostty did not report a terminal TTY. Check that Ghostty is at least 1.4.",
+            )
+        })
+        .collect()
 }
 
 pub fn current_window_id() -> Result<String> {
@@ -90,297 +79,168 @@ pub fn capture(
         args.push(OsString::from(window_id));
     }
     let output = command::run("osascript", &args)?;
-    parse_capture(&output)
+    let mut rows = parse_capture(&output)?;
+    if rows.is_empty() {
+        if let Some(window_id) = window_id {
+            bail!("Ghostty window {window_id:?} is no longer available");
+        }
+        bail!("Ghostty has no restorable terminal surfaces");
+    }
+    rows.sort_by_key(|r| (r.window_index, r.tab_index, r.terminal_index));
+    Ok(rows)
 }
+
+const CAPTURE_HEADER: &str = concat!(
+    "window_index\twindow_id\twindow_name\twindow_x\twindow_y\twindow_width\twindow_height\t",
+    "tab_index\ttab_id\ttab_name\ttab_selected\tterminal_index\tterminal_id\tterminal_name\t",
+    "terminal_focused\tworking_directory\tscrollback_path\ttty\tpane_x\tpane_y\tpane_width\tpane_height",
+);
 
 fn parse_capture(output: &str) -> Result<Vec<CaptureRow>> {
-    let mut lines = output.lines().filter(|line| !line.is_empty());
-    let header = lines
-        .next()
-        .map(|line| line.split('\t').collect::<Vec<_>>())
-        .unwrap_or_default();
-    if header != CAPTURE_HEADER {
+    // The bridge emits literal titles and paths. A leading quote is data.
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .quoting(false)
+        .flexible(true)
+        .from_reader(output.as_bytes());
+    let headers = reader.headers()?.clone();
+    if headers.iter().ne(CAPTURE_HEADER.split('\t')) {
         bail!("unexpected Ghostty capture format");
     }
-    lines.map(parse_capture_row).collect()
+    reader
+        .records()
+        .map(|record| {
+            let mut row = record?;
+            // The command runner trims trailing tabs, including empty geometry fields.
+            if !(15..=headers.len()).contains(&row.len()) {
+                bail!("malformed Ghostty capture row");
+            }
+            while row.len() < headers.len() {
+                row.push_field("");
+            }
+            row.deserialize(Some(&headers))
+                .context("invalid Ghostty capture row")
+        })
+        .collect()
 }
 
-fn parse_capture_row(line: &str) -> Result<CaptureRow> {
-    let mut values = line.split('\t').collect::<Vec<_>>();
-    if (15..CAPTURE_HEADER.len()).contains(&values.len()) {
-        values.resize(CAPTURE_HEADER.len(), "");
-    }
-    if values.len() != CAPTURE_HEADER.len() {
-        bail!("malformed Ghostty capture row");
-    }
-    Ok(CaptureRow {
-        window_index: parse_number(values[0], "window index")?,
-        window_id: values[1].to_owned(),
-        window_name: values[2].to_owned(),
-        window_x: parse_optional_number(values[3], "window x")?,
-        window_y: parse_optional_number(values[4], "window y")?,
-        window_width: parse_optional_number(values[5], "window width")?,
-        window_height: parse_optional_number(values[6], "window height")?,
-        tab_index: parse_number(values[7], "tab index")?,
-        tab_id: values[8].to_owned(),
-        tab_name: values[9].to_owned(),
-        tab_selected: values[10].eq_ignore_ascii_case("true"),
-        terminal_index: parse_number(values[11], "terminal index")?,
-        terminal_id: values[12].to_owned(),
-        tty: values[17].to_owned(),
-        frame: if values[18..22].iter().all(|value| !value.is_empty()) {
-            Some(Rect {
-                x: parse_number(values[18], "pane x")?,
-                y: parse_number(values[19], "pane y")?,
-                width: parse_number(values[20], "pane width")?,
-                height: parse_number(values[21], "pane height")?,
-            })
-        } else {
-            None
-        },
-        terminal_name: values[13].to_owned(),
-        terminal_focused: values[14].eq_ignore_ascii_case("true"),
-        working_directory: PathBuf::from(values[15]),
-        scrollback_path: (!values[16].is_empty()).then(|| PathBuf::from(values[16])),
-        scrollback_file: None,
-        agent_session: None,
-    })
-}
-
-fn parse_number<T>(value: &str, label: &str) -> Result<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    value.parse().with_context(|| format!("invalid {label}"))
-}
-
-fn parse_optional_number<T>(value: &str, label: &str) -> Result<Option<T>>
-where
-    T: std::str::FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        parse_number(value, label).map(Some)
+fn captured_terminal(row: &CaptureRow, session: Option<&AgentSession>) -> Terminal {
+    let cwd = match session {
+        Some(s) if s.agent == Agent::Pi || row.working_directory.as_os_str().is_empty() => &s.cwd,
+        _ => &row.working_directory,
+    };
+    let id = |agent| {
+        session
+            .filter(|s| s.agent == agent)
+            .map(|s| s.session_id.clone())
+    };
+    Terminal {
+        index: row.terminal_index,
+        id: Some(row.terminal_id.clone()),
+        name: row.terminal_name.clone(),
+        focused: row.terminal_focused,
+        working_directory: cwd.to_string_lossy().into_owned(),
+        scrollback_file: row.scrollback_file.clone(),
+        codex_session_id: id(Agent::Codex),
+        amp_thread_id: id(Agent::Amp),
+        claude_session_id: id(Agent::Claude),
+        pi_session_id: id(Agent::Pi),
+        pi_session_file: session
+            .filter(|s| s.agent == Agent::Pi)
+            .and_then(|s| s.session_file.as_ref())
+            .map(|file| file.to_string_lossy().into_owned()),
+        frame: row.frame(),
     }
 }
 
-pub struct SnapshotInput<'a> {
-    pub name: &'a str,
-    pub id: &'a str,
-    pub timestamp: &'a str,
-    pub rows: &'a [CaptureRow],
-    pub process_sessions: &'a [AgentSession],
-    pub warnings: Vec<String>,
-    pub capture_scrollback: bool,
-    pub target_window_id: Option<&'a str>,
-    pub ghostty_version: String,
-}
-
-pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
-    let grouped_windows = input.rows.iter().fold(
-        BTreeMap::<usize, Vec<&CaptureRow>>::new(),
-        |mut grouped, row| {
-            grouped.entry(row.window_index).or_default().push(row);
-            grouped
-        },
-    );
-    let windows = grouped_windows
-        .into_iter()
-        .map(|(window_index, window_rows)| {
-            let first = window_rows[0];
-            let grouped_tabs = window_rows.iter().fold(
-                BTreeMap::<usize, Vec<&&CaptureRow>>::new(),
-                |mut grouped, row| {
-                    grouped.entry(row.tab_index).or_default().push(row);
-                    grouped
-                },
-            );
-            let tabs = grouped_tabs
-                .into_iter()
-                .map(|(tab_index, mut tab_rows)| {
-                    tab_rows.sort_by_key(|row| row.terminal_index);
-                    let first = *tab_rows[0];
-                    let terminals = tab_rows
-                        .into_iter()
-                        .map(|row| {
-                            let mut terminal = Terminal {
-                                index: row.terminal_index,
-                                id: Some(row.terminal_id.clone()),
-                                name: row.terminal_name.clone(),
-                                focused: row.terminal_focused,
-                                working_directory: row
-                                    .working_directory
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                scrollback_file: row.scrollback_file.clone(),
-                                codex_session_id: None,
-                                amp_thread_id: None,
-                                claude_session_id: None,
-                                pi_session_id: None,
-                                pi_session_file: None,
-                                frame: row.frame,
-                            };
-                            if let Some(session) = &row.agent_session {
-                                match session.agent {
-                                    Agent::Amp => {
-                                        terminal.amp_thread_id = Some(session.session_id.clone())
-                                    }
-                                    Agent::Codex => {
-                                        terminal.codex_session_id = Some(session.session_id.clone())
-                                    }
-                                    Agent::Claude => {
-                                        terminal.claude_session_id =
-                                            Some(session.session_id.clone())
-                                    }
-                                    Agent::Pi => {
-                                        terminal.pi_session_id = Some(session.session_id.clone());
-                                        terminal.pi_session_file = session
-                                            .session_file
-                                            .as_ref()
-                                            .map(|path| path.to_string_lossy().into_owned());
-                                    }
-                                }
-                            }
-                            terminal
-                        })
-                        .collect::<Vec<_>>();
-                    let layout = if terminals.len() == 1 {
-                        Some(Layout::Leaf {
-                            terminal: terminals[0].index,
-                        })
-                    } else {
-                        terminals
-                            .iter()
-                            .map(|terminal| terminal.frame.map(|frame| (terminal.index, frame)))
-                            .collect::<Option<Vec<_>>>()
-                            .and_then(|frames| Layout::infer(&frames))
-                    };
-                    Tab {
-                        index: tab_index,
-                        id: Some(first.tab_id.clone()),
-                        name: first.tab_name.clone(),
-                        selected: first.tab_selected,
-                        terminals,
-                        layout,
-                    }
+pub fn windows(
+    rows: &[CaptureRow],
+    assignments: &HashMap<&str, &AgentSession>,
+    warnings: &mut Vec<String>,
+) -> Vec<Window> {
+    let mut windows = Vec::new();
+    for window in rows.chunk_by(|a, b| a.window_index == b.window_index) {
+        let first = &window[0];
+        let mut tabs = Vec::new();
+        for tab in window.chunk_by(|a, b| a.tab_index == b.tab_index) {
+            let row = &tab[0];
+            let terminals = tab
+                .iter()
+                .map(|pane| {
+                    captured_terminal(pane, assignments.get(pane.terminal_id.as_str()).copied())
                 })
                 .collect();
-            Window {
-                index: window_index,
-                id: Some(first.window_id.clone()),
-                name: first.window_name.clone(),
-                position: first
-                    .window_x
-                    .zip(first.window_y)
-                    .map(|(x, y)| Position { x, y }),
-                size: first
-                    .window_width
-                    .zip(first.window_height)
-                    .map(|(width, height)| Size { width, height }),
-                tabs,
-            }
-        })
-        .collect::<Vec<_>>();
-    let tabs_count = windows.iter().map(|window| window.tabs.len()).sum();
-    let detected_codex_sessions = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Codex)
-        .cloned()
-        .collect();
-    let detected_amp_threads = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Amp)
-        .cloned()
-        .collect();
-    let detected_claude_sessions = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Claude)
-        .cloned()
-        .collect();
-    let detected_pi_sessions = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Pi)
-        .cloned()
-        .collect();
-    let mut warnings = input.warnings;
-    for window in &windows {
-        for tab in &window.tabs {
-            if tab.terminals.len() > 1 && tab.layout.is_none() {
+            let layout = tab_layout(tab);
+            if layout.is_none() {
                 warnings.push(format!(
                     "Split layout for tab {}.{} was unavailable; unzoom panes and grant Accessibility permission before saving. It will restore as right-hand splits.",
-                    window.index, tab.index
+                    row.window_index, row.tab_index
                 ));
             }
+            tabs.push(Tab {
+                index: row.tab_index,
+                id: Some(row.tab_id.clone()),
+                name: row.tab_name.clone(),
+                selected: row.tab_selected,
+                terminals,
+                layout,
+            });
         }
+        windows.push(Window {
+            index: first.window_index,
+            id: Some(first.window_id.clone()),
+            name: first.window_name.clone(),
+            position: first
+                .window_x
+                .zip(first.window_y)
+                .map(|(x, y)| Position { x, y }),
+            size: first
+                .window_width
+                .zip(first.window_height)
+                .map(|(width, height)| Size { width, height }),
+            tabs,
+        });
     }
-    Snapshot {
-        version: SNAPSHOT_VERSION,
-        name: input.name.to_owned(),
-        id: input.id.to_owned(),
-        saved_at: Local::now().to_rfc3339(),
-        timestamp: input.timestamp.to_owned(),
-        ghostty_version: input.ghostty_version,
-        rz_version: env!("CARGO_PKG_VERSION").into(),
-        scrollback_bytes: None,
-        scrollback_stored_bytes: None,
-        tabs_count,
-        terminals_count: input.rows.len(),
-        scrollback_captured: input.capture_scrollback,
-        scope: match input.target_window_id {
-            Some(window_id) => Scope::Window {
-                window_id: window_id.to_owned(),
-            },
-            None => Scope::AllWindows,
-        },
-        windows,
-        detected_codex_sessions,
-        detected_amp_threads,
-        detected_claude_sessions,
-        detected_pi_sessions,
-        warnings,
-        limitations: vec![
-            "Pane bounds are restored for the saved window size; macOS window constraints can limit an exact match."
-                .into(),
-            if input.capture_scrollback {
-                "Scrollback restores as plain text output, without original styling or interactive state."
-                    .into()
-            } else {
-                "Scrollback was intentionally skipped for this fast snapshot.".into()
-            },
-            "Only Codex, Amp, Claude, and Pi sessions are resumed; arbitrary child processes are not reconstructible."
-                .into(),
-        ],
+    windows
+}
+
+fn tab_layout(rows: &[CaptureRow]) -> Option<Layout> {
+    if let [row] = rows {
+        return Some(Layout::Leaf {
+            terminal: row.terminal_index,
+        });
     }
+    let frames = rows
+        .iter()
+        .map(|row| Some((row.terminal_index, row.frame()?)))
+        .collect::<Option<Vec<_>>>()?;
+    Layout::infer(&frames)
+}
+
+pub enum RestoreMode<'a> {
+    Replace(PathBuf),
+    Keep(HashSet<SessionRef<'a>>),
 }
 
 #[derive(Debug)]
-pub struct RestorePlan {
+pub struct RestorePlan<'a> {
     pub script: String,
-    pub duplicates: Vec<SessionKey>,
+    pub duplicates: Vec<SessionRef<'a>>,
 }
 
-pub fn restore_script(
-    snapshot: &Snapshot,
+pub fn restore_script<'a>(
+    snapshot: &'a Snapshot,
     snapshot_dir: &Path,
-    running_sessions: &HashSet<SessionKey>,
     home: &Path,
-    close_existing: bool,
-    ready_file: Option<&Path>,
-) -> Result<RestorePlan> {
+    mode: &RestoreMode<'_>,
+) -> Result<RestorePlan<'a>> {
     let mut lines = vec![
         SPLIT_GEOMETRY.to_owned(),
         "set rzGeometryFailures to 0".into(),
         "tell application \"Ghostty\"".to_owned(),
         "activate".to_owned(),
     ];
-    if close_existing {
+    if matches!(mode, RestoreMode::Replace(_)) {
         lines.push("set rzExistingWindowIds to id of every window".into());
     }
     let mut duplicates = Vec::new();
@@ -403,64 +263,47 @@ pub fn restore_script(
             {
                 bail!("invalid split layout in tab {}.{}", window.index, tab.index);
             }
-            let first_index = tab.layout.as_ref().map_or(1, Layout::first_terminal);
-            let first_configuration = format!("rzConfig{window_number}_{tab_number}_{first_index}");
-            for (terminal_offset, terminal) in tab.terminals.iter().enumerate() {
+            let suffix = format!("{window_number}_{tab_number}");
+            let tab_variable = format!("rzTab{suffix}");
+            for (offset, terminal) in tab.terminals.iter().enumerate() {
+                let variable = format!("rzConfig{suffix}_{}", offset + 1);
                 append_configuration(
                     &mut lines,
-                    &format!(
-                        "rzConfig{window_number}_{tab_number}_{}",
-                        terminal_offset + 1
-                    ),
+                    &variable,
                     terminal,
                     snapshot_dir,
-                    running_sessions,
-                    &mut duplicates,
                     home,
-                    ready_file,
+                    mode,
+                    &mut duplicates,
                 );
             }
-            let tab_variable = format!("rzTab{window_number}_{tab_number}");
+            let first = tab.layout.as_ref().map_or(1, Layout::first_terminal);
+            let config = format!("rzConfig{suffix}_{first}");
             if tab_offset == 0 {
                 lines.push(format!(
-                    "set {window_variable} to new window with configuration {first_configuration}"
+                    "set {window_variable} to new window with configuration {config}"
                 ));
                 lines.push(format!(
                     "set {tab_variable} to selected tab of {window_variable}"
                 ));
             } else {
                 lines.push(format!(
-                    "set {tab_variable} to new tab in {window_variable} with configuration {first_configuration}"
+                    "set {tab_variable} to new tab in {window_variable} with configuration {config}"
                 ));
             }
-            let terminal_variables = (1..=tab.terminals.len())
-                .map(|index| format!("rzTerminal{window_number}_{tab_number}_{index}"))
-                .collect::<Vec<_>>();
-            let first_terminal = &terminal_variables[first_index - 1];
+            let first_terminal = format!("rzTerminal{suffix}_{first}");
             lines.push(format!(
                 "set {first_terminal} to focused terminal of {tab_variable}"
             ));
 
+            split_lines.push(format!("select tab {tab_variable}"));
             if let Some(layout) = &tab.layout {
-                split_lines.push(format!("select tab {tab_variable}"));
-                append_split_layout(
-                    &mut split_lines,
-                    layout,
-                    window_number,
-                    tab_number,
-                    &tab_variable,
-                );
+                append_split_layout(&mut split_lines, layout, &suffix);
             } else {
-                split_lines.push(format!("select tab {tab_variable}"));
-                for (terminal_offset, _terminal) in tab.terminals.iter().skip(1).enumerate() {
-                    let terminal_number = terminal_offset + 2;
-                    let configuration =
-                        format!("rzConfig{window_number}_{tab_number}_{terminal_number}");
-                    let terminal_variable =
-                        format!("rzTerminal{window_number}_{tab_number}_{terminal_number}");
+                for index in 2..=tab.terminals.len() {
                     split_lines.push(format!(
-                    "set {terminal_variable} to split {first_terminal} direction right with configuration {configuration}"
-                ));
+                        "set rzTerminal{suffix}_{index} to split {first_terminal} direction right with configuration rzConfig{suffix}_{index}"
+                    ));
                 }
             }
             if !tab.name.is_empty() {
@@ -474,11 +317,10 @@ pub fn restore_script(
                 .iter()
                 .position(|terminal| terminal.focused)
                 .unwrap_or(0);
-            if let Some(terminal) = terminal_variables.get(focused) {
-                split_lines.push(format!("focus {terminal}"));
-            }
+            let terminal = format!("rzTerminal{suffix}_{}", focused + 1);
+            split_lines.push(format!("focus {terminal}"));
             if tab.selected {
-                final_focus = terminal_variables.get(focused).cloned();
+                final_focus = Some(terminal);
                 selected_tab = Some(tab_variable);
             }
         }
@@ -491,27 +333,21 @@ pub fn restore_script(
     if let Some(terminal) = final_focus {
         lines.push(format!("focus {terminal}"));
     }
-    if close_existing {
-        append_close_existing(&mut lines, ready_file)?;
+    if let RestoreMode::Replace(ready_file) = mode {
+        append_close_existing(&mut lines, ready_file);
     }
     lines.push("end tell".into());
     lines.push("if rzGeometryFailures > 0 then return \"Window or pane bounds could not be matched for \" & rzGeometryFailures & \" adjustment(s); display or size limits may apply.\"".into());
     lines.push("return \"\"".into());
     let mut seen = HashSet::new();
-    duplicates.retain(|session| seen.insert(session.clone()));
+    duplicates.retain(|session| seen.insert(*session));
     Ok(RestorePlan {
         script: lines.join("\n"),
         duplicates,
     })
 }
 
-fn append_split_layout(
-    lines: &mut Vec<String>,
-    layout: &Layout,
-    window: usize,
-    tab: usize,
-    tab_variable: &str,
-) {
+fn append_split_layout(lines: &mut Vec<String>, layout: &Layout, suffix: &str) {
     let Layout::Split {
         direction,
         first_size,
@@ -522,61 +358,50 @@ fn append_split_layout(
     else {
         return;
     };
-    let first_terminal = format!("rzTerminal{window}_{tab}_{}", first.first_terminal());
+    let first_terminal = format!("rzTerminal{suffix}_{}", first.first_terminal());
     let second_index = second.first_terminal();
-    let second_terminal = format!("rzTerminal{window}_{tab}_{second_index}");
-    let configuration = format!("rzConfig{window}_{tab}_{second_index}");
+    let second_terminal = format!("rzTerminal{suffix}_{second_index}");
+    let configuration = format!("rzConfig{suffix}_{second_index}");
     lines.push(format!("set {second_terminal} to split {first_terminal} direction {} with configuration {configuration}", direction.action()));
-    lines.push(format!("if not my rzResizeSplit({first_terminal}, {second_terminal}, {tab_variable}, {first_size}, {total_size}, {}) then set rzGeometryFailures to rzGeometryFailures + 1", applescript_string(direction.action())));
-    append_split_layout(lines, first, window, tab, tab_variable);
-    append_split_layout(lines, second, window, tab, tab_variable);
+    lines.push(format!("if not my rzResizeSplit({first_terminal}, {second_terminal}, rzTab{suffix}, {first_size}, {total_size}, {}) then set rzGeometryFailures to rzGeometryFailures + 1", applescript_string(direction.action())));
+    append_split_layout(lines, first, suffix);
+    append_split_layout(lines, second, suffix);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_configuration(
+fn append_configuration<'a>(
     lines: &mut Vec<String>,
     variable: &str,
-    terminal: &Terminal,
+    terminal: &'a Terminal,
     snapshot_dir: &Path,
-    running_sessions: &HashSet<SessionKey>,
-    duplicates: &mut Vec<SessionKey>,
     home: &Path,
-    ready_file: Option<&Path>,
+    mode: &RestoreMode<'_>,
+    duplicates: &mut Vec<SessionRef<'a>>,
 ) {
     let cwd = if terminal.working_directory.is_empty() {
         home
     } else {
         Path::new(&terminal.working_directory)
     };
-    lines.push(format!("set {variable} to new surface configuration"));
-    lines.push(format!(
-        "set initial working directory of {variable} to {}",
-        applescript_string(&cwd.to_string_lossy())
-    ));
-    lines.push(format!(
-        "set command of {variable} to {}",
-        applescript_string(&restore_command(
-            terminal,
-            snapshot_dir,
-            running_sessions,
-            duplicates,
-            cwd,
-            ready_file,
-        ))
-    ));
-    lines.push(format!("set wait after command of {variable} to true"));
+    let directory = applescript_string(&cwd.to_string_lossy());
+    let command = restore_command(terminal, snapshot_dir, mode, duplicates, cwd);
+    let command = applescript_string(&command);
+    lines.extend([
+        format!("set {variable} to new surface configuration"),
+        format!("set initial working directory of {variable} to {directory}"),
+        format!("set command of {variable} to {command}"),
+        format!("set wait after command of {variable} to true"),
+    ]);
 }
 
-fn restore_command(
-    terminal: &Terminal,
+fn restore_command<'a>(
+    terminal: &'a Terminal,
     snapshot_dir: &Path,
-    running_sessions: &HashSet<SessionKey>,
-    duplicates: &mut Vec<SessionKey>,
+    mode: &RestoreMode<'_>,
+    duplicates: &mut Vec<SessionRef<'a>>,
     cwd: &Path,
-    ready_file: Option<&Path>,
 ) -> String {
     let mut commands = vec![working_directory_report_command(cwd)];
-    if let Some(ready_file) = ready_file {
+    if let RestoreMode::Replace(ready_file) = mode {
         commands.push(format!(
             "until [ -e {} ]; do /bin/sleep 0.1; done",
             shell_quote(&ready_file.to_string_lossy())
@@ -602,7 +427,18 @@ fn restore_command(
         }
     }
     match terminal.session() {
-        Some(session) if !running_sessions.contains(&session.key()) => {
+        Some(session) if matches!(mode, RestoreMode::Keep(running) if running.contains(&session)) =>
+        {
+            duplicates.push(session);
+            commands.push(format!(
+                "/usr/bin/printf '\\n[rz] {} {} already running: %s\\n' {}",
+                session.agent.label(),
+                session.agent.unit(),
+                shell_quote(session.id)
+            ));
+            commands.push("exec /bin/zsh -l".into());
+        }
+        Some(session) => {
             let binary = shell_word(&agent_binary(session.agent));
             let id = shell_quote(session.id);
             commands.push(match session.agent {
@@ -621,16 +457,6 @@ fn restore_command(
                     None => format!("exec {binary} --session {id}"),
                 },
             });
-        }
-        Some(session) => {
-            duplicates.push(session.key());
-            commands.push(format!(
-                "/usr/bin/printf '\\n[rz] {} {} already running: %s\\n' {}",
-                session.agent.label(),
-                session.agent.unit(),
-                shell_quote(session.id)
-            ));
-            commands.push("exec /bin/zsh -l".into());
         }
         None => commands.push("exec /bin/zsh -l".into()),
     }
@@ -678,8 +504,7 @@ fn working_directory_report_command(cwd: &Path) -> String {
     )
 }
 
-fn append_close_existing(lines: &mut Vec<String>, ready_file: Option<&Path>) -> Result<()> {
-    let ready_file = ready_file.ok_or_else(|| anyhow::anyhow!("missing restore readiness file"))?;
+fn append_close_existing(lines: &mut Vec<String>, ready_file: &Path) {
     let ready_path = shell_quote(&ready_file.to_string_lossy());
     let ready_command =
         format!("/usr/bin/touch -- {ready_path}; /bin/sleep 5; /bin/rm -f -- {ready_path}");
@@ -699,26 +524,21 @@ fn append_close_existing(lines: &mut Vec<String>, ready_file: Option<&Path>) -> 
         r#"do shell script "/usr/bin/nohup /usr/bin/osascript -e " & quoted form of rzCloseScript & " >/dev/null 2>&1 &""#
             .into(),
     );
-    Ok(())
 }
 
 fn append_window_geometry(lines: &mut Vec<String>, window: &Window) {
     let (Some(position), Some(size)) = (window.position, window.size) else {
         return;
     };
+    let size = format!("{{{}, {}}}", size.width, size.height);
+    let position = format!("{{{}, {}}}", position.x, position.y);
     lines.extend([
         "tell application \"System Events\"".into(),
         "tell process \"Ghostty\"".into(),
-        format!(
-            "set size of front window to {{{}, {}}}",
-            size.width, size.height
-        ),
-        format!(
-            "set position of front window to {{{}, {}}}",
-            position.x, position.y
-        ),
-        format!("if (size of front window) is not {{{}, {}}} then set rzGeometryFailures to rzGeometryFailures + 1", size.width, size.height),
-        format!("if (position of front window) is not {{{}, {}}} then set rzGeometryFailures to rzGeometryFailures + 1", position.x, position.y),
+        format!("set size of front window to {size}"),
+        format!("set position of front window to {position}"),
+        format!("if (size of front window) is not {size} then set rzGeometryFailures to rzGeometryFailures + 1"),
+        format!("if (position of front window) is not {position} then set rzGeometryFailures to rzGeometryFailures + 1"),
         "end tell".into(),
         "end tell".into(),
     ]);
@@ -735,9 +555,6 @@ fn applescript_string(value: &str) -> String {
 }
 
 fn shell_quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".into();
-    }
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -758,6 +575,7 @@ fn shell_word(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Rect;
 
     fn terminal() -> Terminal {
         Terminal {
@@ -780,7 +598,7 @@ mod tests {
     fn parses_capture_tsv() {
         let output = format!(
             "{}\n2\twindow-current\tWork\t100\t120\t1200\t800\t1\ttab-1\tProject\ttrue\t1\tterminal-1\tamp\ttrue\t/tmp/project\t\t/dev/ttys001\n",
-            CAPTURE_HEADER.join("\t")
+            CAPTURE_HEADER
         );
         let rows = parse_capture(&output).unwrap();
         assert_eq!(rows.len(), 1);
@@ -791,28 +609,67 @@ mod tests {
     }
 
     #[test]
+    fn capture_preserves_literal_quotes_and_trailing_empty_columns() {
+        let pane = "1\tw\tWork\t\t\t\t\t1\tt\tTest\ttrue\t1\tp\t\"東京\"\ttrue";
+        let output =
+            format!("{CAPTURE_HEADER}\n{pane}\n{pane}\t/tmp\t\t/dev/ttys001\t-5\t0\t640\t480");
+        let rows = parse_capture(&output).unwrap();
+        assert_eq!(rows[0].terminal_name, "\"東京\"");
+        assert_eq!(rows[0].frame(), None);
+        assert!(rows[0].tty.is_empty());
+        assert_eq!(rows[1].frame().unwrap().x, -5);
+        assert!(parse_capture(&format!("{output}\textra")).is_err());
+        assert!(parse_capture(&format!("{CAPTURE_HEADER}\n1\tw")).is_err());
+        assert!(parse_capture(&output.replace("window_id", "wrong")).is_err());
+        assert!(parse_capture(&output.replace("-5", "invalid")).is_err());
+    }
+
+    #[test]
+    fn captured_pi_pane_uses_the_tracked_directory_and_file() {
+        let row = CaptureRow {
+            working_directory: "/old".into(),
+            ..Default::default()
+        };
+        let session = AgentSession {
+            agent: Agent::Pi,
+            pid: 101,
+            tty: "ttys001".into(),
+            cwd: "/project".into(),
+            session_id: "work".into(),
+            session_file: Some("/sessions/work.jsonl".into()),
+            command: "pi".into(),
+        };
+        let terminal = captured_terminal(&row, Some(&session));
+        assert_eq!(terminal.working_directory, "/project");
+        assert_eq!(terminal.session(), Some(session.key()));
+        assert_eq!(
+            terminal.pi_session_file.as_deref(),
+            Some("/sessions/work.jsonl")
+        );
+        assert_eq!(captured_terminal(&row, None).working_directory, "/old");
+    }
+
+    #[test]
     fn restores_amp_threads_and_avoids_duplicates() {
         let terminal = terminal();
         let mut duplicates = Vec::new();
         let command = restore_command(
             &terminal,
             Path::new("/tmp/state"),
-            &HashSet::new(),
+            &RestoreMode::Keep(HashSet::new()),
             &mut duplicates,
             Path::new("/Users/me/project"),
-            None,
         );
         assert!(command.contains("amp threads continue"));
         assert!(duplicates.is_empty());
 
-        let running = HashSet::from([terminal.session().unwrap().key()]);
+        let running = HashSet::from([terminal.session().unwrap()]);
         let command = restore_command(
             &terminal,
             Path::new("/tmp/state"),
-            &running,
+            &RestoreMode::Keep(running),
             &mut duplicates,
             Path::new("/Users/me/project"),
-            None,
         );
         assert!(command.contains("Amp thread already running"));
         assert!(!command.contains("amp threads continue"));
@@ -829,10 +686,9 @@ mod tests {
         let command = restore_command(
             &terminal,
             Path::new("/tmp/state"),
-            &HashSet::new(),
+            &RestoreMode::Keep(HashSet::new()),
             &mut duplicates,
             Path::new("/Users/me/project"),
-            None,
         );
         assert!(command.contains(" resume "));
         assert!(command.contains(id));
@@ -840,14 +696,13 @@ mod tests {
         assert!(!command.contains(" --config "));
         assert!(duplicates.is_empty());
 
-        let running = HashSet::from([terminal.session().unwrap().key()]);
+        let running = HashSet::from([terminal.session().unwrap()]);
         let command = restore_command(
             &terminal,
             Path::new("/tmp/state"),
-            &running,
+            &RestoreMode::Keep(running),
             &mut duplicates,
             Path::new("/Users/me/project"),
-            None,
         );
         assert!(command.contains("Codex session already running"));
         assert!(!command.contains(" resume "));
@@ -911,10 +766,8 @@ mod tests {
         let script = restore_script(
             &snapshot,
             Path::new("/tmp/state"),
-            &HashSet::new(),
             Path::new("/tmp"),
-            false,
-            None,
+            &RestoreMode::Keep(HashSet::new()),
         )
         .unwrap()
         .script;
@@ -932,10 +785,8 @@ mod tests {
             restore_script(
                 &invalid,
                 Path::new("/tmp/state"),
-                &HashSet::new(),
                 Path::new("/tmp"),
-                false,
-                None
+                &RestoreMode::Keep(HashSet::new()),
             )
             .is_err()
         );
@@ -951,10 +802,9 @@ mod tests {
         let command = restore_command(
             &terminal,
             temp.path(),
-            &HashSet::new(),
+            &RestoreMode::Keep(HashSet::new()),
             &mut Vec::new(),
             Path::new("/tmp/project"),
-            None,
         );
         assert!(command.contains("--replay-scrollback"));
         assert!(!command.contains("/bin/cat --"));
@@ -971,24 +821,22 @@ mod tests {
         let command = restore_command(
             &terminal,
             Path::new("/tmp/state"),
-            &HashSet::new(),
+            &RestoreMode::Keep(HashSet::new()),
             &mut Vec::new(),
             Path::new("/Users/me/project"),
-            None,
         );
         assert!(command.contains("pi --session"));
         assert!(command.contains("Pi sessions"));
         assert!(!command.contains("--continue"));
 
         let mut duplicates = Vec::new();
-        let running = HashSet::from([terminal.session().unwrap().key()]);
+        let running = HashSet::from([terminal.session().unwrap()]);
         let command = restore_command(
             &terminal,
             Path::new("/tmp/state"),
-            &running,
+            &RestoreMode::Keep(running),
             &mut duplicates,
             Path::new("/Users/me/project"),
-            None,
         );
         assert!(command.contains("Pi session already running"));
         assert!(!command.contains("pi --session"));
@@ -1003,10 +851,9 @@ mod tests {
         let command = restore_command(
             &terminal,
             Path::new("/tmp/state"),
-            &HashSet::new(),
+            &RestoreMode::Keep(HashSet::new()),
             &mut Vec::new(),
             Path::new("/Users/me/project"),
-            None,
         );
         assert!(command.contains("claude --resume"));
         assert!(command.contains("b1fa0daa-ce10-446e-9648-e838f1b192b2"));
@@ -1058,7 +905,7 @@ mod tests {
     #[test]
     fn escapes_the_nested_close_window_applescript() {
         let mut lines = Vec::new();
-        append_close_existing(&mut lines, Some(Path::new("/tmp/ready"))).unwrap();
+        append_close_existing(&mut lines, Path::new("/tmp/ready"));
         let script = lines.join("\n");
 
         assert!(script.contains(r#"tell application \"Ghostty\""#));

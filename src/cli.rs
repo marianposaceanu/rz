@@ -1,71 +1,77 @@
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use anyhow::{Result, bail};
-use clap::{ArgGroup, Parser, error::ErrorKind};
+use clap::{ArgGroup, CommandFactory, Parser, error::ErrorKind};
 
 pub const MINIMUM_WATCH_INTERVAL: u64 = 10;
 
 #[derive(Debug, Parser)]
 #[command(name = "rz", version, about, no_binary_name = true)]
+#[command(after_help = "Examples:
+  rz --save work
+  rz --list 1
+  rz --session work --dry-run
+  rz --session work --keep-existing")]
 #[command(group(ArgGroup::new("action").args([
-    "save", "watch", "watch_status", "watch_stop", "clean", "list",
-    "install_pi_extension", "replay_scrollback", "watch_worker", "ui",
+    "save", "watch", "watch_status", "watch_stop", "list",
+    "install_pi_extension", "replay_scrollback", "watch_worker",
 ])))]
 #[command(group(ArgGroup::new("restore_options").args([
-    "restore", "session", "keep_existing", "dry_run",
+    "restore", "session", "keep_existing",
 ]).multiple(true).conflicts_with("action")))]
 #[command(group(ArgGroup::new("window_action").args(["save", "watch"])))]
 struct Cli {
-    /// Open the interactive workspace and storage manager
-    #[arg(long)]
-    ui: bool,
-    /// Restore directly, using the newest snapshot unless --session is set
-    #[arg(long)]
-    restore: bool,
-    /// Save a named Ghostty workspace
-    #[arg(long, value_name = "NAME")]
+    /// Save a named workspace
+    #[arg(short, long, value_name = "NAME")]
     save: Option<String>,
-    /// Skip terminal history when saving
-    #[arg(long, requires = "save")]
-    no_scrollback: bool,
-    /// Save only the front window (the default for watchers)
+    /// Save only the front window (default for watchers)
     #[arg(long, requires = "window_action", conflicts_with_all = ["all_windows", "window_id"])]
     current_window: bool,
-    #[arg(long, requires = "save", hide = true)]
-    window_id: Option<String>,
-    /// Start a watcher that stops when this shell exits
-    #[arg(long, value_name = "NAME", requires = "every")]
+    /// Skip terminal history for a faster save
+    #[arg(long, requires = "save")]
+    no_scrollback: bool,
+    /// List newest first or inspect a snapshot by number
+    #[arg(short, long, num_args = 0..=1, value_name = "NUMBER", value_parser = parse_number)]
+    list: Option<Option<usize>>,
+    /// Remove snapshots older than AGE (default 7d)
+    #[arg(long, num_args = 0..=1, value_name = "AGE", default_missing_value = "7d", value_parser = parse_age)]
+    #[arg(conflicts_with_all = ["action", "restore_options"])]
+    clean: Option<u64>,
+    /// Preview a restore or cleanup without making changes
+    #[arg(short = 'n', long, conflicts_with = "action")]
+    dry_run: bool,
+
+    /// Replace open windows with the newest snapshot
+    #[arg(short, long, help_heading = "Restore")]
+    restore: bool,
+    /// Restore by name, timestamp or snapshot ID
+    #[arg(long, value_name = "SELECTOR", help_heading = "Restore")]
+    session: Option<String>,
+    /// Restore alongside open windows
+    #[arg(short, long, help_heading = "Restore")]
+    keep_existing: bool,
+
+    /// Start saving until this shell exits
+    #[arg(long, value_name = "NAME", requires = "every", help_heading = "Watch")]
     watch: Option<String>,
-    /// Watch interval, such as 30s, 15m, or 1h
-    #[arg(long, requires = "watch", value_name = "INTERVAL", value_parser = parse_interval)]
+    /// Set a save interval such as 30s, 15m or 1h
+    #[arg(long, requires = "watch", value_name = "INTERVAL", value_parser = parse_interval, help_heading = "Watch")]
     every: Option<u64>,
-    /// Watch all Ghostty windows
-    #[arg(long, requires = "watch")]
+    /// Watch every window
+    #[arg(long, requires = "watch", help_heading = "Watch")]
     all_windows: bool,
     /// Show this shell's watcher
-    #[arg(long)]
+    #[arg(long, help_heading = "Watch")]
     watch_status: bool,
     /// Stop this shell's watcher
-    #[arg(long)]
+    #[arg(long, help_heading = "Watch")]
     watch_stop: bool,
-    /// Remove snapshots older than AGE (default: 7d)
-    #[arg(long, num_args = 0..=1, value_name = "AGE", default_missing_value = "7d", value_parser = parse_age)]
-    clean: Option<u64>,
-    /// List snapshots, or inspect a number from the list
-    #[arg(long, num_args = 0..=1, value_name = "NUMBER", value_parser = parse_number)]
-    list: Option<Option<usize>>,
-    /// Restore the newest snapshot with this name, timestamp, or ID
-    #[arg(long, value_name = "SELECTOR")]
-    session: Option<String>,
-    /// Leave existing windows open after restoring
-    #[arg(long)]
-    keep_existing: bool,
-    /// Preview a restore without changing Ghostty
-    #[arg(long)]
-    dry_run: bool,
+
     /// Install or update the Pi session tracker
-    #[arg(long)]
+    #[arg(long, help_heading = "Setup")]
     install_pi_extension: bool,
+    #[arg(long, requires = "save", hide = true)]
+    window_id: Option<String>,
     #[arg(long, hide = true)]
     replay_scrollback: Option<PathBuf>,
     #[arg(long, num_args = 8, hide = true)]
@@ -74,11 +80,10 @@ struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Ui,
     Save(SaveOptions),
     Restore(RestoreOptions),
     List(Option<usize>),
-    Clean { age_seconds: u64 },
+    Clean { age_seconds: u64, dry_run: bool },
     StartWatch(WatchOptions),
     WatchStatus,
     WatchStop,
@@ -141,9 +146,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
         }
         Err(error) => return Err(error.into()),
     };
-    Ok(if cli.ui {
-        Command::Ui
-    } else if let Some(name) = cli.save {
+    Ok(if let Some(name) = cli.save {
         Command::Save(SaveOptions {
             name,
             capture_scrollback: !cli.no_scrollback,
@@ -165,22 +168,28 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
     } else if cli.watch_stop {
         Command::WatchStop
     } else if let Some(args) = cli.watch_worker {
+        let [token, name, interval, owner, started, scope, window, path]: [String; 8] = args
+            .try_into()
+            .expect("Clap requires eight watcher arguments");
         Command::WatchWorker(WorkerOptions {
-            token: args[0].clone(),
-            name: args[1].clone(),
-            interval_seconds: args[2].parse()?,
-            owner_pid: args[3].parse()?,
-            owner_started_at: args[4].clone(),
-            scope: match args[5].as_str() {
+            token,
+            name,
+            interval_seconds: interval.parse()?,
+            owner_pid: owner.parse()?,
+            owner_started_at: started,
+            scope: match scope.as_str() {
                 "current-window" => WatchScope::CurrentWindow,
                 "all-windows" => WatchScope::AllWindows,
                 _ => bail!("invalid watcher scope"),
             },
-            window_id: (args[6] != "-").then(|| args[6].clone()),
-            state_path: args[7].clone(),
+            window_id: (window != "-").then_some(window),
+            state_path: path,
         })
     } else if let Some(age_seconds) = cli.clean {
-        Command::Clean { age_seconds }
+        Command::Clean {
+            age_seconds,
+            dry_run: cli.dry_run,
+        }
     } else if let Some(number) = cli.list {
         Command::List(number)
     } else if cli.install_pi_extension {
@@ -194,7 +203,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
             close_existing: !cli.keep_existing,
         })
     } else {
-        Command::Ui
+        Command::Print(Cli::command().render_help().to_string())
     })
 }
 
@@ -234,7 +243,7 @@ fn parse_interval(value: &str) -> Result<u64> {
     parse_duration(value, MINIMUM_WATCH_INTERVAL)
 }
 
-pub(crate) fn parse_age(value: &str) -> Result<u64> {
+fn parse_age(value: &str) -> Result<u64> {
     parse_duration(value, 1)
 }
 
@@ -264,6 +273,18 @@ mod tests {
                 window_id: None,
             })
         );
+    }
+
+    #[test]
+    fn short_flags_match_their_long_forms() {
+        for (short, long) in [
+            ("-s work", "--save work"),
+            ("-l 2", "--list 2"),
+            ("-rkn", "--restore --keep-existing --dry-run"),
+        ] {
+            let command = |args: &str| parse(args.split_whitespace().map(OsString::from)).unwrap();
+            assert_eq!(command(short), command(long));
+        }
     }
 
     #[test]
@@ -341,9 +362,10 @@ mod tests {
     }
 
     #[test]
-    fn opens_manager_by_default_and_keeps_direct_restore_explicit() {
-        assert_eq!(parse(strings(&[])).unwrap(), Command::Ui);
-        assert_eq!(parse(strings(&["--ui"])).unwrap(), Command::Ui);
+    fn shows_help_by_default_and_keeps_direct_restore_explicit() {
+        let help = parse(strings(&["--help"])).unwrap();
+        assert_eq!(parse(strings(&[])).unwrap(), help);
+        assert!(parse(strings(&["--ui"])).is_err());
         assert_eq!(
             parse(strings(&["--restore"])).unwrap(),
             Command::Restore(RestoreOptions {
@@ -383,10 +405,13 @@ mod tests {
             vec!["--save", "work", "--dry-run"],
             vec!["--list", "--session", "work"],
             vec!["--clean", "--watch-stop"],
+            vec!["--clean", "--session", "work"],
+            vec!["--clean", "--keep-existing"],
+            vec!["--clean", "--restore", "-n"],
+            vec!["--list", "-n"],
             vec!["--no-scrollback"],
             vec!["--every", "15m"],
             vec!["--current-window"],
-            vec!["--ui", "--session", "work"],
             vec!["--ui", "--restore"],
             vec!["--restore", "--save", "work"],
             vec!["--watch", "work"],

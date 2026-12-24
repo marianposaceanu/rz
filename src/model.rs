@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const SNAPSHOT_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
     #[serde(default)]
@@ -57,17 +57,6 @@ impl Snapshot {
 
     pub fn sessions(&self) -> impl Iterator<Item = SessionRef<'_>> {
         self.terminals().filter_map(Terminal::session)
-    }
-
-    pub fn agent_counts(&self) -> impl Iterator<Item = (Agent, usize)> + '_ {
-        Agent::ALL.into_iter().map(|agent| {
-            (
-                agent,
-                self.sessions()
-                    .filter(|session| session.agent == agent)
-                    .count(),
-            )
-        })
     }
 }
 
@@ -163,11 +152,14 @@ impl Terminal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Amp,
     Claude,
+    #[default]
     Codex,
     Pi,
 }
@@ -187,9 +179,7 @@ impl Agent {
     pub const fn unit(self) -> &'static str {
         match self {
             Self::Amp => "thread",
-            Self::Claude => "session",
-            Self::Codex => "session",
-            Self::Pi => "session",
+            Self::Claude | Self::Codex | Self::Pi => "session",
         }
     }
 }
@@ -207,7 +197,7 @@ impl fmt::Display for Agent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSession {
-    #[serde(default = "default_agent")]
+    #[serde(default)]
     pub agent: Agent,
     pub pid: u32,
     pub tty: String,
@@ -219,41 +209,23 @@ pub struct AgentSession {
     pub session_file: Option<PathBuf>,
 }
 
-const fn default_agent() -> Agent {
-    Agent::Codex
-}
-
 impl AgentSession {
-    pub fn key(&self) -> SessionKey {
-        SessionKey {
+    pub fn key(&self) -> SessionRef<'_> {
+        SessionRef {
             agent: self.agent,
-            id: self.session_id.clone(),
+            id: &self.session_id,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SessionKey {
-    pub agent: Agent,
-    pub id: String,
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionRef<'a> {
     pub agent: Agent,
     pub id: &'a str,
 }
 
-impl SessionRef<'_> {
-    pub fn key(self) -> SessionKey {
-        SessionKey {
-            agent: self.agent,
-            id: self.id.to_owned(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureRow {
     pub window_index: usize,
     pub window_id: String,
@@ -268,17 +240,29 @@ pub struct CaptureRow {
     pub tab_selected: bool,
     pub terminal_index: usize,
     pub terminal_id: String,
-    pub tty: String,
-    pub frame: Option<Rect>,
     pub terminal_name: String,
     pub terminal_focused: bool,
     pub working_directory: PathBuf,
     pub scrollback_path: Option<PathBuf>,
+    pub tty: String,
+    pub pane_x: Option<i64>,
+    pub pane_y: Option<i64>,
+    pub pane_width: Option<i64>,
+    pub pane_height: Option<i64>,
+    #[serde(skip)]
     pub scrollback_file: Option<String>,
-    pub agent_session: Option<AgentSession>,
 }
 
 impl CaptureRow {
+    pub fn frame(&self) -> Option<Rect> {
+        Some(Rect {
+            x: self.pane_x?,
+            y: self.pane_y?,
+            width: self.pane_width?,
+            height: self.pane_height?,
+        })
+    }
+
     pub fn has_geometry(&self) -> bool {
         self.window_x.is_some()
             && self.window_y.is_some()

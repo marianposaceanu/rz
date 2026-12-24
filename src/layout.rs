@@ -107,23 +107,19 @@ impl Layout {
                     Direction::Horizontal => Direction::Vertical,
                     Direction::Vertical => Direction::Horizontal,
                 };
+                let spans_bounds = |side| {
+                    perpendicular
+                        .start(side)
+                        .abs_diff(perpendicular.start(bounds))
+                        <= 1
+                        && perpendicular
+                            .size(side)
+                            .abs_diff(perpendicular.size(bounds))
+                            <= 1
+                };
                 if !(0..=2).contains(&gap)
-                    || perpendicular
-                        .start(first_bounds)
-                        .abs_diff(perpendicular.start(bounds))
-                        > 1
-                    || perpendicular
-                        .start(second_bounds)
-                        .abs_diff(perpendicular.start(bounds))
-                        > 1
-                    || perpendicular
-                        .size(first_bounds)
-                        .abs_diff(perpendicular.size(bounds))
-                        > 1
-                    || perpendicular
-                        .size(second_bounds)
-                        .abs_diff(perpendicular.size(bounds))
-                        > 1
+                    || !spans_bounds(first_bounds)
+                    || !spans_bounds(second_bounds)
                 {
                     continue;
                 }
@@ -154,7 +150,7 @@ impl Layout {
             return false;
         }
         leaves.sort_unstable();
-        leaves == (1..=terminals).collect::<Vec<_>>()
+        leaves.into_iter().eq(1..=terminals)
     }
 
     fn collect_valid_leaves(&self, leaves: &mut Vec<usize>) -> bool {

@@ -13,8 +13,8 @@ module RZ::Output
     "#{name.ljust(11)}  #{value}"
   end
 
-  def box(title, lines, error: false)
-    columns = RZ::Native.rz_columns(error ? 2 : 1)
+  def box(title, lines, io: $stdout)
+    columns = RZ::Native.rz_columns(io.fileno)
     width = (columns > 0 ? columns.clamp(5, 92) : 92) - 4
     rule = "─" * (width + 2)
     result = ["╭#{rule}╮"]
@@ -25,12 +25,7 @@ module RZ::Output
       end
     end
     result << "╰#{rule}╯"
-    text = result.join("\n")
-    if error
-      warn text
-    else
-      puts text
-    end
+    io.puts result.join("\n")
   end
 
   def display_width(text)
@@ -41,10 +36,9 @@ module RZ::Output
 
   def wrap(text, width)
     line = text.rstrip
-    return [line] if display_width(line) <= width
-
     indent = line.match?(LABEL_PREFIX) ? 13 : line[/\A */].size
-    prefix = " " * [indent, width - 1].min
+    indent_width = [indent, width - 1].min
+    prefix = " " * indent_width
     parts = []
     while display_width(line) > width
       used = 0
@@ -52,14 +46,15 @@ module RZ::Output
       space = 0
       line.each_char do |char|
         used += display_width(char)
-        space = cut if used == width + 1 && char == " "
+        whitespace = char == " "
+        space = cut if used == width + 1 && whitespace
         break if used > width
 
         cut += 1
-        space = cut if char == " "
+        space = cut if whitespace
       end
-      cut = space if space > prefix.size && line[0, space].strip != ""
-      cut = [cut, prefix.size + 1].max if line.start_with?(prefix)
+      cut = space if space > indent_width && line[0, space].strip != ""
+      cut = [cut, indent_width + 1].max if line.start_with?(prefix)
       cut = 1 if cut.zero?
       parts << line[0, cut].rstrip
       line = prefix + line[cut..].to_s.lstrip

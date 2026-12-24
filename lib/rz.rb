@@ -40,14 +40,16 @@ class RZ
     end
     0
   rescue StandardError => error
-    box("ERROR", [error.message], error: true)
+    box("ERROR", [error.message], io: $stderr)
     1
   end
 
   private
 
   def dispatch(options)
-    case options.action
+    action = options.action
+    dry_run = options.flag?("dry-run")
+    case action
     when "help"
       puts Options::HELP
     when "version"
@@ -55,7 +57,7 @@ class RZ
     when "list"
       @printer.list(options.snapshot_number)
     when "clean"
-      clean(options.cleanup_age, dry_run: options.flag?("dry-run"))
+      clean(options.cleanup_age, dry_run: dry_run)
     when "install-pi-extension"
       install_pi
     when "replay-scrollback"
@@ -65,9 +67,9 @@ class RZ
     when "watch"
       @watcher.start(options["watch"], options.watch_interval, all_windows: options.flag?("all-windows"))
     when "watch-status", "watch-stop"
-      @watcher.status(stop: options.action == "watch-stop")
+      @watcher.status(stop: action == "watch-stop")
     when "restore"
-      restore(options["session"], dry_run: options.flag?("dry-run"), keep_existing: options.flag?("keep-existing"))
+      restore(options["session"], dry_run: dry_run, keep_existing: options.flag?("keep-existing"))
     end
   end
 
@@ -109,9 +111,10 @@ class RZ
       keep_existing: keep_existing,
       running: running
     )
-    return puts(plan.script) if @print_applescript
+    script = plan.script
+    return puts(script) if @print_applescript
 
-    output = @ghostty.execute(plan.script)
+    output = @ghostty.execute(script)
     warnings = plan.warnings.uniq
     warnings << output unless output.empty?
     @printer.restored(snapshot, keep_existing: keep_existing, warnings: warnings)

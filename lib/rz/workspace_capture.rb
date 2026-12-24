@@ -62,6 +62,7 @@ class RZ::WorkspaceCapture
     rows.each do |row|
       source = row["scrollback_path"]
       next unless File.file?(source)
+
       size = File.size(source)
       next if size.zero?
 

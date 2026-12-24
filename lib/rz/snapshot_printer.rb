@@ -10,23 +10,20 @@ class RZ::SnapshotPrinter
     location = label("LOCATION", @store.directory)
     return box("SAVED WORKSPACES", ["No snapshots found.", location]) if rows.empty?
 
-    if number > 0
-      if number > rows.size
-        raise "snapshot number #{number} is out of range; choose 1-#{rows.size} from rz --list"
-      end
+    total = rows.size
+    raise "snapshot number #{number} is out of range; choose 1-#{total} from rz --list" if number > total
+    return details(rows[number - 1], number) if number.positive?
 
-      return details(rows[number - 1], number)
-    end
-    lines = [storage_line(rows.size), ""]
-    rows.each_with_index do |row, i|
+    lines = [storage_line(total), ""]
+    rows.each_with_index do |row, index|
       row.check_readable!
-
-      lines << format("%02d  %s", i + 1, row.id)
+      position = index + 1
+      lines << format("%02d  %s", position, row.id)
       size = bytes(@store.disk_size(row.path))
       lines << "    #{display_time(row.metadata["saved_at"])}  |  #{layout_summary(row)}  |  #{size}"
       lines << "    #{session_summary(row.panes, include_empty: true)}"
-      count = row.metadata.fetch("warnings", []).size
-      lines << "    #{count} warning(s); inspect with rz --list #{i + 1}" if count > 0
+      count = row.warnings.size
+      lines << "    #{count} warning(s); inspect with rz --list #{position}" if count.positive?
       lines << ""
     end
     box("SAVED WORKSPACES", lines + ["", location])
@@ -48,14 +45,15 @@ class RZ::SnapshotPrinter
   def cleaned(result, seconds, dry_run:)
     title = dry_run ? "CLEANUP PREVIEW" : "SNAPSHOTS CLEANED"
     action = dry_run ? "CANDIDATE" : "PURGED"
+    expired = result.expired
     lines = [
       label("OLDER THAN", human_duration(seconds)),
       label("CUTOFF", result.cutoff.iso8601(6)),
-      label(dry_run ? "TO REMOVE" : "REMOVED", "#{result.expired.size} snapshot(s)"),
+      label(dry_run ? "TO REMOVE" : "REMOVED", "#{expired.size} snapshot(s)"),
       label("KEPT", "#{result.kept} newer snapshot(s)"),
       label("LOCATION", @store.directory)
     ]
-    result.expired.each do |snapshot|
+    expired.each do |snapshot|
       lines << label(action, "#{snapshot.id}  |  #{display_time(snapshot.metadata["saved_at"])}")
     end
     result.warnings.each { |text| lines << label("WARNING", text) }
@@ -63,21 +61,17 @@ class RZ::SnapshotPrinter
   end
 
   def preview(snapshot, keep_existing:)
-    windows = if keep_existing
-                "Existing Ghostty windows will remain open"
-              else
-                "Existing Ghostty windows will close after restore"
-              end
+    windows = keep_existing ? "remain open" : "close after restore"
     lines = [
       label("STATUS", "Dry run - Ghostty will not be changed"),
       label("SNAPSHOT", snapshot.id),
       saved_line(snapshot),
       label("LAYOUT", layout_summary(snapshot)),
-      label("WINDOWS", windows)
+      label("WINDOWS", "Existing Ghostty windows will #{windows}")
     ]
     terminals = snapshot.panes
     RZ::SESSION_FIELDS.each do |agent, key|
-      ids = terminals.map { |pane| pane[key] }.compact
+      ids = terminals.filter_map { |pane| pane[key] }
       unit = agent == "amp" ? "thread" : "session"
       lines << label(agent.upcase, ids.empty? ? "none" : count(ids.size, unit))
       ids.each { |id| lines << label("", id) }
@@ -105,9 +99,7 @@ class RZ::SnapshotPrinter
 
   private
 
-  def count(n, unit)
-    "#{n} #{unit}#{n == 1 ? "" : "s"}"
-  end
+  def count(total, unit) = "#{total} #{unit}#{total == 1 ? "" : "s"}"
 
   def human_duration(seconds)
     return count(seconds / 86400, "day") if seconds % 86400 == 0
@@ -136,9 +128,10 @@ class RZ::SnapshotPrinter
   end
 
   def layout_suffix(tab)
-    return "" unless tab["layout"]
+    layout = tab["layout"]
+    return "" unless layout
 
-    directions = layout_directions(tab["layout"])
+    directions = layout_directions(layout)
     names = []
     names << "left/right" if directions.include?("horizontal")
     names << "top/bottom" if directions.include?("vertical")
@@ -154,26 +147,26 @@ class RZ::SnapshotPrinter
   end
 
   def session_summary(terminals, include_empty:)
-    parts = []
-    RZ::SESSION_FIELDS.each do |agent, key|
-      n = terminals.count { |pane| pane[key] }
-      parts << "#{agent.capitalize} #{n}" if include_empty || n > 0
+    parts = RZ::SESSION_FIELDS.filter_map do |agent, key|
+      total = terminals.count { |pane| pane[key] }
+      "#{agent.capitalize} #{total}" if include_empty || total.positive?
     end
     parts.empty? ? "no saved agent sessions" : parts.join(include_empty ? " | " : ", ")
   end
 
-  def storage_line(n)
-    label("STORAGE", "#{count(n, "snapshot")} | #{bytes(@store.disk_size)} on disk")
+  def storage_line(total)
+    label("STORAGE", "#{count(total, "snapshot")} | #{bytes(@store.disk_size)} on disk")
   end
 
   def scrollback_summary(snapshot)
-    return "skipped" unless snapshot.metadata["scrollback_captured"]
+    metadata = snapshot.metadata
+    return "skipped" unless metadata["scrollback_captured"]
 
     files = snapshot.panes.count { |pane| pane["scrollback_file"] }
     return "none" if files.zero?
 
-    original = snapshot.metadata["scrollback_bytes"]
-    stored = snapshot.metadata["scrollback_stored_bytes"]
+    original = metadata["scrollback_bytes"]
+    stored = metadata["scrollback_stored_bytes"]
     text = count(files, "file")
     return "#{text} | plain text" if original.nil? || stored.nil?
 
@@ -194,11 +187,12 @@ class RZ::SnapshotPrinter
   end
 
   def saved_line(snapshot)
-    label("SAVED", "#{display_time(snapshot.metadata["saved_at"])}  |  Ghostty #{snapshot.metadata["ghostty_version"]}")
+    metadata = snapshot.metadata
+    label("SAVED", "#{display_time(metadata["saved_at"])}  |  Ghostty #{metadata["ghostty_version"]}")
   end
 
   def warnings(snapshot)
-    snapshot.metadata.fetch("warnings", []).map { |text| label("WARNING", text) }
+    snapshot.warnings.map { |text| label("WARNING", text) }
   end
 
   def title(item)
@@ -256,6 +250,9 @@ class RZ::SnapshotPrinter
     if frame
       lines << label("BOUNDS", "#{frame["width"]}x#{frame["height"]} at #{frame["x"]},#{frame["y"]}")
     end
-    RZ::SESSION_FIELDS.each { |agent, key| lines << label(agent.upcase, pane[key]) if pane[key] }
+    RZ::SESSION_FIELDS.each do |agent, key|
+      id = pane[key]
+      lines << label(agent.upcase, id) if id
+    end
   end
 end

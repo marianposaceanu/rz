@@ -72,13 +72,8 @@ class RZ::Options
     validate! unless %w[help version].include?(@action)
   end
 
-  def [](key)
-    @values[key]
-  end
-
-  def flag?(key)
-    @values.key?(key)
-  end
+  def [](key) = @values[key]
+  def flag?(key) = @values.key?(key)
 
   def snapshot_number
     value = @values["list"]
@@ -134,23 +129,24 @@ class RZ::Options
       seconds += match[1].to_f * factor
       rest = match.post_match
     end
-    raise "duration must be at least #{minimum} seconds" if seconds.round < minimum
+    seconds = seconds.round
+    raise "duration must be at least #{minimum} seconds" if seconds < minimum
     raise "duration too large" if seconds >= 2**63
 
-    seconds.round
+    seconds
   end
 
   def parse(argv)
     options = {}
     args = argv.dup
-    until args.empty?
-      argument = args.shift
+    while (argument = args.shift)
       name, value = option_parts(argument, args)
       raise "duplicate option --#{name}" if options.key?(name)
 
-      if REQUIRED.include?(name) || OPTIONAL.include?(name)
-        value = args.shift if !value && !args.empty? && !args.first.start_with?("-")
-        raise "missing value for --#{name}" if !value && REQUIRED.include?(name)
+      required = REQUIRED.include?(name)
+      if required || OPTIONAL.include?(name)
+        value ||= args.shift unless args.first&.start_with?("-")
+        raise "missing value for --#{name}" if required && !value
         raise "empty value for --#{name}" if value == ""
       elsif !FLAGS.include?(name) || value
         raise "unexpected argument #{argument.inspect}"
@@ -161,16 +157,14 @@ class RZ::Options
   end
 
   def option_parts(argument, remaining)
-    return argument[2..].split("=", 2) if argument.start_with?("--")
+    suffix = argument[2..]
+    return suffix.split("=", 2) if argument.start_with?("--")
 
     name = SHORT[argument[1]] if argument.start_with?("-")
     raise "unexpected argument #{argument.inspect}" unless name
     return [name, nil] if argument.size == 2
 
-    suffix = argument[2..]
-    if REQUIRED.include?(name) || OPTIONAL.include?(name)
-      return [name, suffix.delete_prefix("=")]
-    end
+    return [name, suffix.delete_prefix("=")] if REQUIRED.include?(name) || OPTIONAL.include?(name)
 
     remaining.unshift("-#{suffix}")
     [name, nil]

@@ -1,6 +1,5 @@
 class RZ::Snapshot
   VERSION = 1
-
   SNAPSHOT_NAME = /\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/.freeze
 
   def self.validate_name!(name)
@@ -16,21 +15,11 @@ class RZ::Snapshot
     @metadata = metadata
   end
 
-  def id
-    @metadata.fetch("id")
-  end
-
-  def windows
-    @metadata.fetch("windows", [])
-  end
-
-  def tabs
-    windows.flat_map { |window| window.fetch("tabs", []) }
-  end
-
-  def panes
-    tabs.flat_map { |tab| tab.fetch("terminals", []) }
-  end
+  def id = @metadata.fetch("id")
+  def windows = @metadata.fetch("windows", [])
+  def tabs = windows.flat_map { |window| window.fetch("tabs", []) }
+  def panes = tabs.flat_map { |tab| tab.fetch("terminals", []) }
+  def warnings = @metadata.fetch("warnings", [])
 
   def saved_at
     Time.iso8601(@metadata.fetch("saved_at"))
@@ -47,7 +36,8 @@ class RZ::Snapshot
   end
 
   def check_readable!
-    raise @metadata["read_error"] if @metadata["read_error"]
+    error = @metadata["read_error"]
+    raise error if error
   end
 
   def validate!

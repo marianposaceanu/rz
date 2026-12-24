@@ -7,8 +7,7 @@ class RZ::RestorePlan
     "claude" => "--resume"
   }.freeze
 
-  # Run after the caller exits so a closing window cannot interrupt rz.
-  CLOSE_WINDOW = <<~APPLESCRIPT.freeze
+  DEFERRED_WINDOW_CLOSE = <<~APPLESCRIPT.freeze
     set rzTerminalToClose to focused terminal of selected tab of rzWindowToClose
     perform action "close_window" on rzTerminalToClose
     delay 0.2
@@ -40,8 +39,7 @@ class RZ::RestorePlan
     @executable = executable
     @home = home
     @running_sessions = running
-    # Login shells may omit the PATH entries from the user's interactive shell.
-    @search_path = ENV.fetch("PATH", "").split(":").reject(&:empty?)
+    @interactive_path = ENV.fetch("PATH", "").split(":").reject(&:empty?)
     @warnings = []
     @ready_file = keep_existing ? nil : "/tmp/ghostty-rz-#{Process.pid}-#{SecureRandom.hex(6)}.ready"
     @lines = [RZ::Ghostty::GEOMETRY, "set rzGeometryFailures to 0", 'tell application "Ghostty"', "activate"]
@@ -62,7 +60,6 @@ class RZ::RestorePlan
         append_tab(window_var, tab, suffix, splits, first_tab: index.zero?)
         selected = "rzTab#{suffix}" if tab["selected"]
       end
-      # Divider sizes depend on the final window bounds.
       append_geometry(window)
       @lines.concat(splits)
       @lines << "select tab #{selected}" unless selected.empty?
@@ -208,7 +205,7 @@ class RZ::RestorePlan
   end
 
   def agent_binary(agent)
-    paths = @search_path.map { |directory| File.join(directory, agent) }
+    paths = @interactive_path.map { |directory| File.join(directory, agent) }
     path = paths.find { |candidate| File.file?(candidate) && File.executable?(candidate) }
     shell_word(path || agent)
   end
@@ -242,7 +239,7 @@ class RZ::RestorePlan
 
     @lines << 'set rzCloseScript to "delay 1" & linefeed & "tell application \\"Ghostty\\"" & linefeed'
     @lines << "repeat with rzExistingWindowId in rzExistingWindowIds"
-    close = CLOSE_WINDOW.lines.map { |line| applescript_string(line.strip) }.join(" & linefeed & ")
+    close = DEFERRED_WINDOW_CLOSE.lines.map { |line| applescript_string(line.strip) }.join(" & linefeed & ")
     target = '"set rzWindowToClose to first window whose id is " & quote & (rzExistingWindowId as text) & quote'
     @lines << %(set rzCloseScript to rzCloseScript & "try" & linefeed & #{target} & linefeed & #{close} & linefeed)
     @lines << "end repeat"

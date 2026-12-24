@@ -10,11 +10,7 @@ class RZ
   include Output
 
   VERSION = "1.0.0".freeze
-  UUID = /
-    [0-9a-f]{8}            # Find a UUID inside a command or filename.
-    (?:-[0-9a-f]{4}){3}    # Three four-digit groups.
-    -[0-9a-f]{12}          # Final group.
-  /ix.freeze
+  UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i.freeze
   POSITIVE_INDEX = /\A[1-9]\d*\z/.freeze
   SESSION_FIELDS = {
     "codex" => "codex_session_id",

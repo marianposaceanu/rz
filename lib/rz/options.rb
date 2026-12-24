@@ -51,12 +51,7 @@ class RZ::Options
     "restore" => %w[session dry-run keep-existing],
     "clean" => %w[dry-run]
   }.freeze
-  DURATION_PART = /
-    \A                      # Consume the next part from the start of the remaining input.
-    (\d+(?:\.\d+)?|\.\d+)   # Whole or fractional amount, including .5.
-    \.? \s*                 # Optional separator in forms such as 2.days.
-    ([a-zµ]*) \s*           # An omitted unit means seconds. More parts may follow.
-  /x.freeze
+  DURATION_PART = /\A (\d+(?:\.\d+)?|\.\d+) \.? \s* ([a-zµ]*) \s*/x.freeze
   UNITS = {
     "ns" => 1e-9, "nsec" => 1e-9, "nanos" => 1e-9,
     "us" => 1e-6, "usec" => 1e-6, "µs" => 1e-6,

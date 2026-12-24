@@ -5,8 +5,6 @@ require "open3"
 require "tmpdir"
 require "timeout"
 
-# Exercise the compiled program, including the native adapter. Never invoke
-# Ghostty or inspect the developer's conversations, windows or watcher files.
 class RZTest < Minitest::Test
   RZ = File.expand_path("../target/rz", __dir__)
   HEADER = %w[window_index window_id window_name window_x window_y window_width window_height
@@ -37,7 +35,7 @@ class RZTest < Minitest::Test
     executable("ps", <<~'SH')
       case "$*" in
         -axwwo*) /bin/cat "$HOME/jobs" ;;
-        *etime=*) echo "${TEST_ELAPSED:-00:01}" ;;
+        *etime=*) echo "${TEST_PROCESS_AGE:-00:01}" ;;
         *lstart=*) /bin/cat "$HOME/owner" ;;
         *command=*) exec /bin/ps "$@" ;;
         *) exit 99 ;;
@@ -327,10 +325,9 @@ class RZTest < Minitest::Test
     PS
     capture(row(1), row(2, tty: 3, title: "project dir"), row(3, tty: 4, title: "elsewhere"))
     write(".codex/state_9.sqlite", "ignore this older database")
-    # The other-directory resume must be newer than the running process, even on a slow host.
-    @env["TEST_ELAPSED"] = "01:00"
+    @env["TEST_PROCESS_AGE"] = "01:00"
     now = Time.now.to_i
-    started_at = now - 60
+    process_started_at = now - 60
     lock = write(".codex/thread-writer-locks/#{IDS[1]}.lock", "")
     executable("lsof", <<~SH)
       case "$*" in
@@ -341,7 +338,7 @@ class RZTest < Minitest::Test
     codex_threads <<~SQL
       ('#{IDS[0]}','/tmp',#{now},#{now},'codex-tui','cli',0),
       ('#{IDS[1]}','/tmp',1,1,'codex-tui','cli',0),
-      ('#{IDS[2]}','/tmp/project dir',#{started_at},#{now},'codex-tui','cli',0),
+      ('#{IDS[2]}','/tmp/project dir',#{process_started_at},#{now},'codex-tui','cli',0),
       ('#{IDS[3]}','/elsewhere',2,#{now},'codex-tui','cli',0),
       ('#{IDS[4]}','/tmp',#{now},#{now},'codex-tui','exec',0),
       ('#{IDS[5]}','/tmp',#{now},#{now},'codex-tui','{}',0);

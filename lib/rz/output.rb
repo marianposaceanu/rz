@@ -1,8 +1,5 @@
 module RZ::Output
-  LABEL_PREFIX = /
-    \A [A-Z0-9.]           # Start with a label character.
-    [A-Z0-9. ]{0,10} [ ]{2} # Up to 11 columns followed by the two-space gutter.
-  /x.freeze
+  LABEL_PREFIX = /\A[A-Z0-9.][A-Z0-9. ]{0,10} {2}/.freeze
 
   private
 

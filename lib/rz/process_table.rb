@@ -1,14 +1,6 @@
 class RZ::ProcessTable
-  ELAPSED_TIME = /
-    \A (?:(\d+)-)?  # Optional days at the start of ps etime.
-    (?:(\d+):)?     # Hours are absent for short-lived jobs.
-    (\d+):(\d+) \z  # Minutes and seconds must finish the field.
-  /x.freeze
-  PROCESS_ROW = /
-    ^ \s* (\d+) \s+     # PID at the start of a ps row.
-    (\S+) \s+ (\S+) \s+ # TTY and process status.
-    (.+) $              # The rest of the line is the command with arguments.
-  /x.freeze
+  ELAPSED_TIME = /\A(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\z/.freeze
+  PROCESS_ROW = /^ \s* (\d+) \s+ (\S+) \s+ (\S+) \s+ (.+) $/x.freeze
   CWD_RECORD = /^n(\/.*)$/.freeze
 
   def started_at(pid)

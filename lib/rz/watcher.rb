@@ -101,7 +101,7 @@ class RZ::Watcher
 
     @stopping = false
     %w[HUP INT TERM].each { |signal| Signal.trap(signal) { @stopping = true } }
-    state = wait_for_state(path, token)
+    state = wait_for_worker_registration(path, token)
     return unless state
 
     save_command = [@executable, "--save", name, "--no-scrollback"]
@@ -189,8 +189,7 @@ class RZ::Watcher
     box(title, [label("NAME", state["name"]), label("WORKER", "PID #{pid}")])
   end
 
-  def wait_for_state(path, token)
-    # The parent publishes state only after it knows the child's PID.
+  def wait_for_worker_registration(path, token)
     40.times do
       break if owns_state?(path, token)
 

@@ -58,7 +58,6 @@ class RZ::Ghostty
   private
 
   def parse_row(line)
-    # Titles are literal, even when they start with a quote. Empty final fields may be trimmed.
     values = line.split("\t", -1)
     raise "malformed Ghostty capture row" unless values.size.between?(15, HEADER.size)
 

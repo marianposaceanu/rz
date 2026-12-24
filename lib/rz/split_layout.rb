@@ -1,4 +1,6 @@
 class RZ::SplitLayout
+  EDGE_TOLERANCE = 1
+  DIVIDER_WIDTH = 0..2
   SPLIT_AXES = {
     "horizontal" => %w[x width y height],
     "vertical" => %w[y height x width]
@@ -18,7 +20,7 @@ class RZ::SplitLayout
 
         left_bounds = bounding_box(left)
         right_bounds = bounding_box(right)
-        next unless (right_bounds[start] - cut).between?(0, 2)
+        next unless DIVIDER_WIDTH.cover?(right_bounds[start] - cut)
         next unless spans_bounds?(left_bounds, full, across, span)
         next unless spans_bounds?(right_bounds, full, across, span)
 
@@ -55,8 +57,7 @@ class RZ::SplitLayout
     frame && frame["width"].positive? && frame["height"].positive?
   end
 
-  # Accessibility rounds coordinates to points and includes a thin divider.
   def spans_bounds?(side, full, across, span)
-    (side[across] - full[across]).abs <= 1 && (side[span] - full[span]).abs <= 1
+    [across, span].all? { |key| (side[key] - full[key]).abs <= EDGE_TOLERANCE }
   end
 end

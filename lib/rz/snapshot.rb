@@ -56,7 +56,6 @@ class RZ::Snapshot
     raise "unsupported snapshot version #{version}" unless version == VERSION
     raise "snapshot has no windows" if windows.empty?
 
-    # Never schedule closing the original windows if a replacement would be empty.
     windows.each do |window|
       tabs = window.fetch("tabs", [])
       raise "snapshot has an empty window" if tabs.empty?

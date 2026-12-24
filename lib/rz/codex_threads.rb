@@ -2,16 +2,8 @@ class RZ::CodexThreads
   HELPERS = %w[exec e app-server mcp-server debug login logout].freeze
   TOLERANCE_SECONDS = 10
   RESUME = /\bresume\s+(#{RZ::UUID})/i.freeze
-  ROLLOUT = /
-    \s (\/.*rollout-[^ ]+-  # Absolute path after the lsof columns.
-    (#{RZ::UUID}) \.jsonl)      # Capture the conversation ID before the extension.
-    \s* $                   # Only trailing whitespace may follow the filename.
-  /x.freeze
-  DIRECTORY_OPTION = /
-    (?:^|\s) (?:-C|--cd)       # An option at the start or after a space.
-    (?:=|\s+)                  # Accept --cd=dir and --cd dir.
-    ("[^"]+"|'[^']+'|\S+)      # Quoted directory or one nonempty word.
-  /x.freeze
+  ROLLOUT = %r{\s (/.*rollout-[^ ]+- (#{RZ::UUID}) \.jsonl) \s* $}x.freeze
+  DIRECTORY_OPTION = /(?:^|\s) (?:-C|--cd) (?:=|\s+) ("[^"]+"|'[^']+'|\S+)/x.freeze
   DATABASE_NAME = /\Astate_\d+\.sqlite\z/.freeze
   TITLE_SPINNER = /\A[⠀-⣿]/.freeze
 
@@ -78,10 +70,9 @@ class RZ::CodexThreads
     return {} unless File.directory?(path)
 
     directory = File.realpath(path)
-    # lsof can return status 1 alongside valid records for open files.
-    output = Open3.capture3("lsof", "-nP", "-a", "-c", "codex", "-Fn", "+d", directory).first
+    open_files = Open3.capture3("lsof", "-nP", "-a", "-c", "codex", "-Fn", "+d", directory).first
     locks = {}
-    output.each_line do |line|
+    open_files.each_line do |line|
       file = line.chomp.delete_prefix("n")
       next unless File.dirname(file) == directory
       next unless file.end_with?(".lock")
@@ -107,14 +98,12 @@ class RZ::CodexThreads
     return [] unless database
 
     locks = writer_locks
-    # The shared server may hold an idle conversation whose last update predates this process.
-    # Only UUIDs validated by writer_locks enter the SQLite IN list.
-    ids = locks.keys.map { |id| "'#{id}'" }.join(",")
-    live = ids.empty? ? "" : " OR id IN (#{ids})"
+    locked_ids = locks.keys.map { |id| "'#{id}'" }.join(",")
+    include_locked = locked_ids.empty? ? "" : " OR id IN (#{locked_ids})"
     query = <<~SQL
       SELECT id, cwd, created_at, updated_at, originator, source
       FROM threads
-      WHERE archived = 0 AND (updated_at >= #{since - TOLERANCE_SECONDS}#{live})
+      WHERE archived = 0 AND (updated_at >= #{since - TOLERANCE_SECONDS}#{include_locked})
     SQL
     data = RZ::Shell.probe("/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1500", database, query)
     return [] if data.empty?
@@ -153,10 +142,9 @@ class RZ::CodexThreads
   def match_startup(job, threads)
     start = job["start"]
     local = threads.select { |thread| thread["cwd"] == job["directory"] }
-    # A live resume can supersede a thread created at startup.
-    live = local.any? { |thread| thread["lock"] && eligible_since?(thread, start) }
+    active_resume = local.any? { |thread| thread["lock"] && eligible_since?(thread, start) }
     fresh = local.select do |thread|
-      next false if live && !thread["lock"]
+      next false if active_resume && !thread["lock"]
 
       (thread["created_at"].to_i - start).abs <= TOLERANCE_SECONDS
     end

@@ -127,7 +127,7 @@ class Rz
       validate_name(value)
       raise "--watch requires --every" unless options.key?("every")
 
-      interval = duration(options["every"], minimum: 10)
+      interval = duration(options["every"], minimum: MIN_WATCH_SECONDS)
       start_watch(value, interval, all_windows: options.key?("all-windows"))
     when "watch-status", "watch-stop"
       watch_status(stop: action == "watch-stop")

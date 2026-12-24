@@ -1,192 +1,143 @@
 # rz
 
-`rz` saves and restores native [Ghostty](https://ghostty.org/) workspaces on
-macOS. A snapshot records windows, tabs, terminal surfaces, split directions and
-pane bounds, working directories, focus, window geometry, non-empty scrollback,
-Codex conversation IDs, Amp thread
-IDs, Claude Code session IDs, and Pi sessions.
-
-`rz` is a small native executable written in Rust. Snapshots created by the
-earlier Ruby releases remain fully compatible.
-
-Direct restores create the complete replacement workspace before closing the old
-Ghostty windows. Use `--keep-existing` when you want an additive restore instead.
+`rz` saves and restores [Ghostty](https://ghostty.org/) workspaces on macOS.
+A snapshot captures windows, tabs, split panes, working directories, focus and
+scrollback. You can also resume Codex, Claude Code, [Amp](https://ampcode.com/)
+and [Pi](https://pi.dev/) sessions.
 
 ## Install
 
-Install with [Homebrew](https://brew.sh/) from
-[Marian’s tap](https://github.com/marianposaceanu/homebrew-tap):
+Saving snapshots and using `--keep-existing` require **Ghostty 1.4 or later**.
+`rz` can still restore older snapshots, including those from the Ruby releases.
+
+1. Install `rz` from [Marian's tap](https://github.com/marianposaceanu/homebrew-tap)
+   with [Homebrew](https://brew.sh/).
+
+   ```sh
+   brew tap marianposaceanu/tap
+   brew install rz
+   ```
+
+2. Enable AppleScript in your Ghostty configuration.
+
+   ```ini
+   macos-applescript = true
+   ```
+
+3. Grant your terminal **Accessibility** permission in macOS so `rz` can measure
+   panes, resize windows and confirm Ghostty's "Close Window?" prompt.
+
+To upgrade, run `brew update` followed by `brew upgrade rz`.
+Version 0.7 removed the interactive manager and the `--ui` flag.
+
+## Save and restore
+
+Save all windows as `work`, list snapshots, then inspect the newest one.
 
 ```sh
-brew tap marianposaceanu/tap
-brew install rz
+rz --save work
+rz --list
+rz --list 1
 ```
 
-To upgrade to the latest release:
+`-s` and `-l` are shortcuts for `--save` and `--list`. Add `--current-window`
+to save only the front window or `--no-scrollback` to skip terminal history.
 
-```sh
-brew update
-brew upgrade rz
-```
+**Restoring replaces open windows by default.** `rz` opens the saved windows first.
+Use `--session` to select a snapshot by name, timestamp or ID.
 
-Saving workspaces and checking for duplicate sessions with `--keep-existing`
-require Ghostty 1.4 or newer on macOS. Snapshots saved with earlier versions
-remain readable. Turn on the AppleScript API in Ghostty's configuration.
+| Action | Newest snapshot | Newest snapshot named `work` |
+| --- | --- | --- |
+| Preview only (`-n`) | `rz --dry-run` | `rz --session work --dry-run` |
+| Keep open windows (`-k`) | `rz --keep-existing` | `rz --session work --keep-existing` |
+| Replace open windows (`-r`) | `rz --restore` | `rz --session work` |
 
-```ini
-macos-applescript = true
-```
+Run `rz` for help or `rz --version` to check your version.
 
-Grant Accessibility permission to the terminal that runs `rz` if you want it to
-restore window geometry and confirm Ghostty's **Close Window?** sheet.
+### Split panes
 
-## Use
+Unzoom panes before saving. `rz` switches tabs to measure each pane, then
+returns to the original tab. If the layout is missing, extra panes open
+to the right. Display changes and minimum pane sizes can affect the fit.
 
-Run `rz` to see the available commands. For a quick round trip, save with
-`rz -s work`, inspect the latest snapshot with `rz -l 1`, then preview the
-restore with `rz -n`. Use `rz -r` to replace the open windows or `rz -k` to
-keep them.
+## Automatic snapshots
 
-```sh
-rz                              # show help and available commands
-
-rz --save work                  # save a named workspace
-rz --save work --no-scrollback  # faster save without terminal history
-rz --save work --current-window # save only the front Ghostty window
-
-rz --restore                    # restore the newest snapshot directly
-rz --session work               # restore the newest snapshot named work
-rz --session work --dry-run     # preview a restore
-rz --keep-existing              # restore without closing existing windows
-
-rz --list                       # list snapshots
-rz --list 3                     # inspect snapshot number 3
-rz --clean --dry-run            # preview snapshots older than seven days
-rz --clean                      # remove snapshots older than seven days
-rz --clean 30d                  # choose another maximum age
-rz --version                    # print the installed version
-```
-
-Start a shell-scoped automatic snapshot watcher with:
+Save the front window every 15 minutes without scrollback.
 
 ```sh
 rz --watch backup --every 15m
-rz --watch-status
-rz --watch-stop
 ```
 
-The watcher stops when its owning shell exits. It saves the current Ghostty
-window by default; pass `--all-windows` to save the complete app.
+The watcher tracks that window until the shell exits. Add `--all-windows`
+to track every window. Run `rz --watch-status` or `rz --watch-stop` in the
+shell that started the watcher.
 
-Snapshots and watcher state live under
-`~/.local/state/ghostty-rz`. Override that location with `RZ_STATE_DIR`.
+## Agent sessions
 
-Every output header shows the running `rz` version. Save output and `--list`
-include snapshot sizes and total storage on disk, compact agent counts, and pane
-counts per tab. `--list NUMBER` shows the saved pane bounds and creating version.
+`rz` uses each pane's terminal device (TTY) to identify its foreground agent,
+even when panes share titles and directories. If a match is ambiguous, `rz`
+warns you and saves the pane without a session. If no pane reports a TTY,
+the save fails.
 
-Version 0.7 removes the interactive manager and the `--ui` flag. Running
-`rz` without arguments prints help and leaves Ghostty untouched.
+| Agent | Resume command | Session source |
+| --- | --- | --- |
+| Codex | `codex resume <id>` | Command line, SQLite or open rollout file |
+| Claude Code | `claude --resume <id>` | Interactive CLI record in `~/.claude/sessions/<pid>.json` |
+| Amp | `amp threads continue <id>` | Command line or open thread log |
+| Pi | `pi --session <file>` | File tracked by the [Pi extension](#pi-extension) |
 
-### Scrollback storage
+With `--keep-existing`, `rz` opens a shell if the session is already running
+or suspended. `rz` doesn't restart other programs.
 
-Scrollback is compressed with fast LZ4 by default. Watchers skip scrollback for
-fast automatic saves. Compression and playback are built into `rz`; no external compressor
-is required. Files use the standard LZ4 frame format with a content checksum.
-The save summary shows the original and compressed sizes. Snapshot metadata stays
-readable in `state.json` alongside `scrollback/*.txt.lz4` files.
+### Codex
 
-Older snapshots with plain-text scrollback remain restorable. `--no-scrollback`
-continues to skip terminal history entirely. Pi, Codex, Amp, and Claude conversation
-files remain in their own storage locations; snapshot sizes do not include them.
+If Codex says "This conversation is open in another app", check for another
+active client. If you just quit Ghostty, wait for the shared server to release
+the conversation, then press <kbd>r</kbd> in the affected pane.
 
-### Split layouts
+<details>
+<summary>How <code>rz</code> matches Codex conversations</summary>
 
-For tabs with multiple panes, `rz` reads pane bounds through macOS Accessibility,
-reconstructs left/right and top/bottom splits, and adjusts each divider while
-restoring. Nested and mixed layouts are supported. Capture temporarily selects
-tabs to measure their panes, then restores the original selection.
+`rz` reserves IDs from `codex resume <id>` and uses the directory set by `-C`.
+It matches other conversations in `~/.codex/state_*.sqlite` by directory and
+start time, preferring those with active writer locks. It skips subagents
+and `codex exec`.
 
-Grant Accessibility permission to the terminal running `rz`. Unzoom panes before
-saving so every pane can be measured. Exact pane bounds can be reproduced at the
-saved window size; changed displays, window constraints, and Ghostty's minimum
-pane sizes can prevent a match. `rz` reports unavailable layouts and failed divider
-adjustments. Snapshots created before this support lack split geometry; save a
-fresh snapshot to preserve the layout.
+Matches can be uncertain when several conversations share a directory. After
+you use the Codex picker, `rz` may need a writer lock or a new message to
+identify the conversation.
 
-When a terminal is running Codex, [Amp](https://ampcode.com/), Claude Code, or [Pi](https://pi.dev/),
-`rz` matches the foreground agent to its pane using the terminal device (TTY).
-Panes can share titles and working directories. Suspended jobs still count
-when checking for duplicates during a restore. If no pane reports a TTY, the
-save fails. If only some panes lack a TTY or a match is ambiguous, `rz` warns
-and saves those panes without an agent to resume.
+`rz` resumes Codex without configuration overrides so it can reconnect to the
+shared server. To skip startup update prompts, set
+`check_for_update_on_startup = false` in `~/.codex/config.toml`.
 
-Restore uses `codex resume` for a Codex conversation, `amp threads continue` for
-an Amp thread, `claude --resume` for a Claude Code session, and `pi --session` with the
-exact saved session file for Pi. If the same session is
-still running during an additive restore, `rz` opens a plain shell instead of
-starting a duplicate.
+</details>
 
-`rz` runs `codex resume <id>` without configuration overrides so Codex can
-reconnect to its shared server. That server can keep conversations open briefly
-after Ghostty quits. If Codex says a conversation is open in another app, check
-for another active client. If the previous client just quit, wait for the server
-to release the conversation and press `r` in the affected pane. To skip startup
-update prompts, set `check_for_update_on_startup = false` in `~/.codex/config.toml`.
+### Pi extension
 
-Only interactive terminal CLIs are detected. Codex conversations are looked up in
-`~/.codex/state_*.sqlite` and matched to the running TUIs as a set. Recent Codex
-versions keep thread writer locks open in the shared app server; `rz` prefers
-these live threads over stale startup conversations and can identify an idle
-resumed thread even before its next message. Otherwise it looks for a thread
-created when the process started, then per directory in start order against the
-most recently updated threads, then, for a session resumed from another
-directory, the newest thread touched since the process started, which is only
-attached to a terminal whose title is that thread's directory name. Subagent and
-`codex exec` threads are skipped, a thread named on a command line (`codex resume
-<id>`) is reserved for that process, and `-C` is honoured. The older open rollout
-file remains a fallback. Claude Code sessions come from
-`~/.claude/sessions/<pid>.json`; background sessions and sessions started by an
-IDE or the SDK are ignored.
+Run `rz --install-pi-extension` after installing or upgrading `rz`.
+In open Pi terminals, run `/reload` or restart Pi.
 
-### Pi sessions
+Keep the original session files. The extension records their paths in
+`~/.pi/agent/rz-sessions/`. Set `PI_CODING_AGENT_DIR` to use a different
+Pi configuration directory. Ephemeral (`--no-session`), noninteractive and
+RPC sessions can't resume.
 
-Install the bundled Pi extension once:
+## Storage and cleanup
 
-```sh
-rz --install-pi-extension
-```
+`rz --list` shows disk usage. Snapshots and watcher state live under
+`~/.local/state/ghostty-rz`. Set `RZ_STATE_DIR` to change the location.
 
-Run `/reload` in already-open Pi terminals, or restart Pi. Then save and restore
-workspaces with the usual `rz` commands. Run the installer again after an `rz`
-upgrade to update the extension.
+Each snapshot contains `state.json` and any saved scrollback in
+`scrollback/*.txt.lz4`. `rz` replays both LZ4 and older uncompressed files
+as plain text. Snapshots exclude agent conversation files.
 
-Pi replaces its process command line and does not keep its session file open, so
-the extension records the active session file, ID, working directory, and process
-start time under `~/.pi/agent/rz-sessions/`. It updates the mapping when sessions
-start, switch, fork, or reload, and removes it on shutdown. `PI_CODING_AGENT_DIR`
-overrides the Pi configuration directory for both the installer and session lookup.
-
-Custom Pi session IDs and storage directories work because restore uses the
-exact file path. Restore skips ephemeral (`--no-session`), noninteractive and
-RPC sessions. Keep the original Pi session files available for restore.
-If a Pi session cannot be identified, the snapshot includes a warning instead of
-guessing a conversation.
-
-## Limits
-
-When split geometry is unavailable, additional surfaces restore as right-hand
-splits. Scrollback is replayed as text,
-not as a running process. `rz` can resume detected Codex conversations, Amp
-threads, Claude Code sessions, and tracked Pi sessions, but it cannot reconstruct
-arbitrary programs. A Codex conversation resumed through the picker is only
-recognised once it has either acquired a live writer lock or received a message.
-Codex matching is still heuristic when several conversations share a directory.
-If a running Codex terminal cannot be identified, the snapshot includes a warning.
+Preview cleanup with `rz --clean --dry-run`. Run `rz --clean` to delete
+snapshots older than seven days. Use `rz --clean 30d` for a 30-day cutoff.
 
 ## Development
 
-Build and test from source with Rust 1.88 or later:
+Build and test with Rust 1.88 or later and Node.js.
 
 ```sh
 cargo build --release

@@ -13,11 +13,11 @@ pub const MINIMUM_WATCH_INTERVAL: u64 = 10;
   rz --session work --dry-run
   rz --session work --keep-existing")]
 #[command(group(ArgGroup::new("action").args([
-    "save", "watch", "watch_status", "watch_stop", "clean", "list",
+    "save", "watch", "watch_status", "watch_stop", "list",
     "install_pi_extension", "replay_scrollback", "watch_worker",
 ])))]
 #[command(group(ArgGroup::new("restore_options").args([
-    "restore", "session", "keep_existing", "dry_run",
+    "restore", "session", "keep_existing",
 ]).multiple(true).conflicts_with("action")))]
 #[command(group(ArgGroup::new("window_action").args(["save", "watch"])))]
 struct Cli {
@@ -35,7 +35,11 @@ struct Cli {
     list: Option<Option<usize>>,
     /// Remove snapshots older than AGE (default 7d)
     #[arg(long, num_args = 0..=1, value_name = "AGE", default_missing_value = "7d", value_parser = parse_age)]
+    #[arg(conflicts_with_all = ["action", "restore_options"])]
     clean: Option<u64>,
+    /// Preview a restore or cleanup without making changes
+    #[arg(short = 'n', long, conflicts_with = "action")]
+    dry_run: bool,
 
     /// Replace open windows with the newest snapshot
     #[arg(short, long, help_heading = "Restore")]
@@ -46,9 +50,6 @@ struct Cli {
     /// Restore alongside open windows
     #[arg(short, long, help_heading = "Restore")]
     keep_existing: bool,
-    /// Preview a restore without changing Ghostty
-    #[arg(short = 'n', long, help_heading = "Restore")]
-    dry_run: bool,
 
     /// Start saving until this shell exits
     #[arg(long, value_name = "NAME", requires = "every", help_heading = "Watch")]
@@ -82,7 +83,7 @@ pub enum Command {
     Save(SaveOptions),
     Restore(RestoreOptions),
     List(Option<usize>),
-    Clean { age_seconds: u64 },
+    Clean { age_seconds: u64, dry_run: bool },
     StartWatch(WatchOptions),
     WatchStatus,
     WatchStop,
@@ -182,7 +183,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
             state_path: args[7].clone(),
         })
     } else if let Some(age_seconds) = cli.clean {
-        Command::Clean { age_seconds }
+        Command::Clean {
+            age_seconds,
+            dry_run: cli.dry_run,
+        }
     } else if let Some(number) = cli.list {
         Command::List(number)
     } else if cli.install_pi_extension {
@@ -398,6 +402,10 @@ mod tests {
             vec!["--save", "work", "--dry-run"],
             vec!["--list", "--session", "work"],
             vec!["--clean", "--watch-stop"],
+            vec!["--clean", "--session", "work"],
+            vec!["--clean", "--keep-existing"],
+            vec!["--clean", "--restore", "-n"],
+            vec!["--list", "-n"],
             vec!["--no-scrollback"],
             vec!["--every", "15m"],
             vec!["--current-window"],

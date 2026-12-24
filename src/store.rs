@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 
 use crate::{
     model::Snapshot,
@@ -28,6 +28,10 @@ impl SnapshotEntry {
         self.state
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    pub fn saved_at(&self) -> Result<DateTime<FixedOffset>> {
+        Ok(DateTime::parse_from_rfc3339(&self.snapshot()?.saved_at)?)
     }
 
     pub fn id(&self) -> &str {
@@ -63,16 +67,7 @@ impl SnapshotStore {
             let state = Self::read(&path).map_err(|error| format!("{error:#}"));
             snapshots.push(SnapshotEntry { path, state });
         }
-        snapshots.sort_by_cached_key(|entry| {
-            (
-                entry
-                    .state
-                    .as_ref()
-                    .ok()
-                    .and_then(|snapshot| DateTime::parse_from_rfc3339(&snapshot.saved_at).ok()),
-                entry.id().to_owned(),
-            )
-        });
+        snapshots.sort_by_cached_key(|entry| (entry.saved_at().ok(), entry.id().to_owned()));
         Ok(snapshots)
     }
 

@@ -61,6 +61,7 @@ rz --keep-existing              # restore without closing existing windows
 
 rz --list                       # list snapshots
 rz --list 3                     # inspect snapshot number 3
+rz --clean --dry-run            # preview snapshots older than seven days
 rz --clean                      # remove snapshots older than seven days
 rz --clean 30d                  # choose another maximum age
 rz --version                    # print the installed version

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, Local};
+use chrono::{Duration, Local};
 use regex::Regex;
 use tempfile::Builder;
 
@@ -71,7 +71,10 @@ impl App {
             Command::Save(options) => self.save(options),
             Command::Restore(options) => self.restore(options),
             Command::List(number) => self.list(number),
-            Command::Clean { age_seconds } => self.clean(age_seconds),
+            Command::Clean {
+                age_seconds,
+                dry_run,
+            } => self.clean(age_seconds, dry_run),
             Command::StartWatch(options) => self.start_watch(options),
             Command::WatchStatus => self.watch_status(),
             Command::WatchStop => self.stop_watch(),
@@ -315,50 +318,49 @@ impl App {
         ))
     }
 
-    fn clean(&self, age_seconds: u64) -> Result<()> {
+    fn clean(&self, age_seconds: u64, dry_run: bool) -> Result<()> {
         let age = Duration::try_seconds(i64::try_from(age_seconds)?)
             .context("cleanup age is too large")?;
         let cutoff = Local::now()
             .checked_sub_signed(age)
             .context("cleanup cutoff is out of range")?;
-        let mut removed = Vec::new();
+        let (title, count_label, item_label) = if dry_run {
+            ("CLEANUP PREVIEW", "TO REMOVE", "CANDIDATE")
+        } else {
+            ("SNAPSHOTS CLEANED", "REMOVED", "PURGED")
+        };
+        let mut items = Vec::new();
         let mut kept = 0;
         let mut warnings = Vec::new();
         for entry in self.snapshots.entries()? {
-            let result = (|| -> Result<()> {
-                let snapshot = entry.snapshot()?;
-                let saved_at = DateTime::parse_from_rfc3339(&snapshot.saved_at)?;
-                if saved_at < cutoff {
-                    self.snapshots.remove(&entry.path)?;
-                    removed.push((snapshot.id.clone(), saved_at));
-                } else {
-                    kept += 1;
+            let id = entry.id();
+            match entry.saved_at() {
+                Ok(saved) if saved >= cutoff => kept += 1,
+                Ok(saved) => {
+                    if !dry_run && let Err(error) = self.snapshots.remove(&entry.path) {
+                        warnings.push(format!("kept {id}: {error}"));
+                        continue;
+                    }
+                    let time = display_time(&saved.to_rfc3339());
+                    items.push(ui::labeled(item_label, format!("{id}  |  {time}")));
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                warnings.push(format!("kept {}: {error}", entry.id()));
+                Err(error) => warnings.push(format!("kept {id}: {error}")),
             }
         }
         let mut lines = vec![
             ui::labeled("OLDER THAN", human_duration(age_seconds)),
             ui::labeled("CUTOFF", cutoff.to_rfc3339()),
-            ui::labeled("REMOVED", format!("{} snapshot(s)", removed.len())),
+            ui::labeled(count_label, format!("{} snapshot(s)", items.len())),
             ui::labeled("KEPT", format!("{kept} newer snapshot(s)")),
             ui::labeled("LOCATION", self.snapshots.root.to_string_lossy()),
         ];
-        lines.extend(removed.into_iter().map(|(id, saved_at)| {
-            ui::labeled(
-                "PURGED",
-                format!("{id}  |  {}", display_time(&saved_at.to_rfc3339())),
-            )
-        }));
+        lines.extend(items);
         lines.extend(
             warnings
                 .iter()
                 .map(|warning| ui::labeled("WARNING", warning)),
         );
-        ui::print_box("SNAPSHOTS CLEANED", &lines);
+        ui::print_box(title, &lines);
         Ok(())
     }
 }

@@ -33,7 +33,6 @@ class RZ
     @executable = File.realpath(RZ::Native.rz_executable)
     @print_applescript = ENV.fetch("RZ_PRINT_APPLESCRIPT", "") == "1"
     @ghostty = Ghostty.new
-    @layout = SplitLayout.new
 
     processes = ProcessTable.new
     @pi_tracker = PiTracker.new(@home, processes: processes)
@@ -69,12 +68,7 @@ class RZ
     when "replay-scrollback"
       replay_scrollback(options["replay-scrollback"])
     when "save"
-      save(
-        options["save"],
-        current_window: options.flag?("current-window"),
-        window_id: options["window-id"],
-        scrollback: !options.flag?("no-scrollback")
-      )
+      save(options)
     when "watch"
       start_watch(options["watch"], options.watch_interval, all_windows: options.flag?("all-windows"))
     when "watch-status", "watch-stop"
@@ -82,6 +76,17 @@ class RZ
     when "restore"
       restore(options["session"], dry_run: options.flag?("dry-run"), keep_existing: options.flag?("keep-existing"))
     end
+  end
+
+  def save(options)
+    capture = WorkspaceCapture.new(@store, ghostty: @ghostty, sessions: @sessions)
+    snapshot = capture.save(
+      options["save"],
+      current_window: options.flag?("current-window"),
+      window_id: options["window-id"],
+      scrollback: !options.flag?("no-scrollback")
+    )
+    @printer.saved(snapshot)
   end
 
   def replay_scrollback(path)
@@ -138,7 +143,7 @@ require_relative "rz/process_table"
 require_relative "rz/pi_tracker"
 require_relative "rz/codex_threads"
 require_relative "rz/agent_sessions"
-require_relative "capture"
+require_relative "rz/workspace_capture"
 require_relative "watch"
 require_relative "rz/split_layout"
 require_relative "rz/restore_plan"

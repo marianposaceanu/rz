@@ -20,7 +20,7 @@ class RZ::SnapshotStore
       Dir.mkdir(File.join(staging, "scrollback"))
       yield staging
       metadata["saved_at"] = Time.now.iso8601(6)
-      RZ::AtomicFile.write(File.join(staging, "state.json"), JSON.pretty_generate(metadata))
+      RZ::AtomicFile.write_json(File.join(staging, "state.json"), metadata)
       File.rename(staging, path)
     ensure
       FileUtils.remove_entry(staging) if File.directory?(staging)
@@ -31,15 +31,14 @@ class RZ::SnapshotStore
   def entries
     return [] unless File.directory?(@directory)
 
-    snapshots = []
-    Dir.children(@directory).each do |name|
+    snapshots = Dir.children(@directory).filter_map do |name|
       next if name.start_with?(".")
 
       path = File.join(@directory, name)
       next unless File.lstat(path).directory?
       next unless File.file?(File.join(path, "state.json"))
 
-      snapshots << RZ::Snapshot.new(path, read_metadata(path))
+      RZ::Snapshot.new(path, read_metadata(path))
     end
     snapshots.sort_by { |snapshot| [snapshot.saved_at&.to_f || -Float::INFINITY, snapshot.id] }.reverse
   end
@@ -52,9 +51,7 @@ class RZ::SnapshotStore
     exact = snapshots.find { |snapshot| File.basename(snapshot.path) == selector }
     return exact if exact
 
-    match = snapshots.find do |snapshot|
-      snapshot.metadata["name"] == selector || snapshot.metadata["timestamp"] == selector
-    end
+    match = snapshots.find { |snapshot| snapshot.metadata.values_at("name", "timestamp").include?(selector) }
     raise "no saved session matches #{selector.inspect}; run rz --list" unless match
 
     match
@@ -67,16 +64,14 @@ class RZ::SnapshotStore
     kept = 0
 
     entries.each do |snapshot|
-      begin
-        if snapshot.older_than?(cutoff)
-          remove_snapshot(snapshot.path) unless dry_run
-          expired << snapshot
-        else
-          kept += 1
-        end
-      rescue StandardError => error
-        warnings << "kept #{snapshot.id}: #{error.message}"
+      if snapshot.older_than?(cutoff)
+        remove_snapshot(snapshot.path) unless dry_run
+        expired << snapshot
+      else
+        kept += 1
       end
+    rescue StandardError => error
+      warnings << "kept #{snapshot.id}: #{error.message}"
     end
     Cleanup.new(cutoff, expired, kept, warnings)
   end
@@ -108,8 +103,8 @@ class RZ::SnapshotStore
   end
 
   def remove_snapshot(path)
-    raise "unsafe snapshot path" if File.dirname(path) != @directory
-    raise "unsafe snapshot path" unless File.lstat(path).directory?
+    safe_directory = File.dirname(path) == @directory && File.lstat(path).directory?
+    raise "unsafe snapshot path" unless safe_directory
 
     FileUtils.remove_entry(path)
   end

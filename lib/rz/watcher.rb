@@ -49,7 +49,7 @@ class RZ::Watcher
         in: "/dev/null", out: file, err: file, pgroup: true
       )
     end
-    RZ::AtomicFile.write(path, JSON.pretty_generate(state))
+    RZ::AtomicFile.write_json(path, state)
 
     lines = [
       label("NAME", name),
@@ -93,7 +93,8 @@ class RZ::Watcher
     RZ::Snapshot.validate_name!(name)
     owner = Integer(owner, 10)
     seconds = Integer(seconds, 10)
-    expected_scope = window == "-" ? ALL_WINDOWS : CURRENT_WINDOW
+    all_windows = window == "-"
+    expected_scope = all_windows ? ALL_WINDOWS : CURRENT_WINDOW
     raise "invalid watcher token" unless token.match?(WATCH_TOKEN)
     raise "invalid watcher interval" if seconds < MIN_INTERVAL
     raise "invalid watcher state path" unless path == state_path(owner)
@@ -105,20 +106,20 @@ class RZ::Watcher
     return unless state
 
     save_command = [@executable, "--save", name, "--no-scrollback"]
-    save_command.concat(["--window-id", window]) unless window == "-"
+    save_command.concat(["--window-id", window]) unless all_windows
     begin
       while !@stopping && owner_alive?(owner, marker)
         break unless owns_state?(path, token)
 
         state["last_attempt_at"] = Time.now.iso8601(6)
         state.delete("last_error")
-        RZ::AtomicFile.write(path, JSON.pretty_generate(state))
+        RZ::AtomicFile.write_json(path, state)
 
         success = system(*save_command)
         record_save(state, name, seconds, success: success)
         break unless owns_state?(path, token)
 
-        RZ::AtomicFile.write(path, JSON.pretty_generate(state))
+        RZ::AtomicFile.write_json(path, state)
         break unless wait_for_next_save(seconds, owner, marker)
       end
     ensure
@@ -128,18 +129,15 @@ class RZ::Watcher
 
   private
 
-  def state_path(owner)
-    File.join(@directory, "shell-#{owner}.json")
-  end
+  def state_path(owner) = File.join(@directory, "shell-#{owner}.json")
+  def monotonic_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  def shell_started_at(pid) = RZ::Shell.probe("ps", "-p", pid.to_s, "-o", "lstart=")
+  def owns_state?(path, token) = read_state(path)&.fetch("token") == token
 
   def read_state(path)
     JSON.parse(File.read(path)) if File.file?(path)
   rescue StandardError
     nil
-  end
-
-  def shell_started_at(pid)
-    RZ::Shell.probe("ps", "-p", pid.to_s, "-o", "lstart=")
   end
 
   def owner_alive?(pid, marker)
@@ -152,22 +150,18 @@ class RZ::Watcher
   end
 
   def active?(state)
-    return false unless state
-    return false if state["owner_pid"] != Process.ppid
+    owner = Process.ppid
+    return false if !state || state["owner_pid"] != owner
 
     pid = state["worker_pid"]
     token = state["token"].to_s
     return false unless pid.is_a?(Integer)
     return false unless pid.between?(2, 2_147_483_647)
     return false unless token.match?(WATCH_TOKEN)
-    return false unless owner_alive?(Process.ppid, state["owner_started_at"])
+    return false unless owner_alive?(owner, state["owner_started_at"])
 
     command_line = RZ::Shell.probe("ps", "-ww", "-p", pid.to_s, "-o", "command=")
     command_line.include?("--watch-worker #{token} ")
-  end
-
-  def owns_state?(path, token)
-    read_state(path)&.fetch("token") == token
   end
 
   def interval_label(seconds)
@@ -190,33 +184,32 @@ class RZ::Watcher
   end
 
   def wait_for_worker_registration(path, token)
-    40.times do
-      break if owns_state?(path, token)
+    0.upto(40) do |attempt|
+      sleep 0.05 if attempt.positive?
+      state = read_state(path)
+      next if state&.fetch("token") != token
 
-      sleep 0.05
+      return state["worker_pid"] == Process.pid ? state : nil
     end
-    state = read_state(path)
-    return unless state
-    return if state["token"] != token || state["worker_pid"] != Process.pid
-
-    state
+    nil
   end
 
   def record_save(state, name, seconds, success:)
     now = Time.now
+    timestamp = now.iso8601(6)
     if success
-      state["last_success_at"] = now.iso8601(6)
+      state["last_success_at"] = timestamp
       state["last_snapshot_id"] = @store.resolve(name).id
     else
-      state["last_error"] = "save failed at #{now.iso8601(6)}; see watcher log"
+      state["last_error"] = "save failed at #{timestamp}; see watcher log"
     end
     state["next_attempt_at"] = (now + seconds).iso8601(6)
   end
 
   def wait_for_next_save(seconds, owner, marker)
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    deadline = monotonic_time + seconds
     until @stopping
-      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      remaining = deadline - monotonic_time
       return true if remaining <= 0
 
       sleep [remaining, 1.0].min

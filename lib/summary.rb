@@ -98,7 +98,11 @@ class Rz
   end
 
   def preview(snapshot, keep_existing:)
-    windows = keep_existing ? "Existing Ghostty windows will remain open" : "Existing Ghostty windows will close after restore"
+    windows = if keep_existing
+                "Existing Ghostty windows will remain open"
+              else
+                "Existing Ghostty windows will close after restore"
+              end
     lines = [
       label("STATUS", "Dry run - Ghostty will not be changed"),
       label("SNAPSHOT", snapshot["id"]),

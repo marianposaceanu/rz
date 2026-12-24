@@ -7,6 +7,11 @@ pub const MINIMUM_WATCH_INTERVAL: u64 = 10;
 
 #[derive(Debug, Parser)]
 #[command(name = "rz", version, about, no_binary_name = true)]
+#[command(after_help = "Examples:
+  rz --save work
+  rz --list 1
+  rz --session work --dry-run
+  rz --session work --keep-existing")]
 #[command(group(ArgGroup::new("action").args([
     "save", "watch", "watch_status", "watch_stop", "clean", "list",
     "install_pi_extension", "replay_scrollback", "watch_worker",
@@ -16,53 +21,56 @@ pub const MINIMUM_WATCH_INTERVAL: u64 = 10;
 ]).multiple(true).conflicts_with("action")))]
 #[command(group(ArgGroup::new("window_action").args(["save", "watch"])))]
 struct Cli {
-    /// Restore directly, using the newest snapshot unless --session is set
-    #[arg(long)]
-    restore: bool,
-    /// Save a named Ghostty workspace
-    #[arg(long, value_name = "NAME")]
+    /// Save a named workspace
+    #[arg(short, long, value_name = "NAME")]
     save: Option<String>,
-    /// Skip terminal history when saving
-    #[arg(long, requires = "save")]
-    no_scrollback: bool,
-    /// Save only the front window (the default for watchers)
+    /// Save only the front window (default for watchers)
     #[arg(long, requires = "window_action", conflicts_with_all = ["all_windows", "window_id"])]
     current_window: bool,
-    #[arg(long, requires = "save", hide = true)]
-    window_id: Option<String>,
-    /// Start a watcher that stops when this shell exits
-    #[arg(long, value_name = "NAME", requires = "every")]
-    watch: Option<String>,
-    /// Watch interval, such as 30s, 15m, or 1h
-    #[arg(long, requires = "watch", value_name = "INTERVAL", value_parser = parse_interval)]
-    every: Option<u64>,
-    /// Watch all Ghostty windows
-    #[arg(long, requires = "watch")]
-    all_windows: bool,
-    /// Show this shell's watcher
-    #[arg(long)]
-    watch_status: bool,
-    /// Stop this shell's watcher
-    #[arg(long)]
-    watch_stop: bool,
-    /// Remove snapshots older than AGE (default: 7d)
+    /// Skip terminal history for a faster save
+    #[arg(long, requires = "save")]
+    no_scrollback: bool,
+    /// List newest first or inspect a snapshot by number
+    #[arg(short, long, num_args = 0..=1, value_name = "NUMBER", value_parser = parse_number)]
+    list: Option<Option<usize>>,
+    /// Remove snapshots older than AGE (default 7d)
     #[arg(long, num_args = 0..=1, value_name = "AGE", default_missing_value = "7d", value_parser = parse_age)]
     clean: Option<u64>,
-    /// List snapshots, or inspect a number from the list
-    #[arg(long, num_args = 0..=1, value_name = "NUMBER", value_parser = parse_number)]
-    list: Option<Option<usize>>,
-    /// Restore the newest snapshot with this name, timestamp, or ID
-    #[arg(long, value_name = "SELECTOR")]
+
+    /// Replace open windows with the newest snapshot
+    #[arg(short, long, help_heading = "Restore")]
+    restore: bool,
+    /// Restore by name, timestamp or snapshot ID
+    #[arg(long, value_name = "SELECTOR", help_heading = "Restore")]
     session: Option<String>,
-    /// Leave existing windows open after restoring
-    #[arg(long)]
+    /// Restore alongside open windows
+    #[arg(short, long, help_heading = "Restore")]
     keep_existing: bool,
     /// Preview a restore without changing Ghostty
-    #[arg(long)]
+    #[arg(short = 'n', long, help_heading = "Restore")]
     dry_run: bool,
+
+    /// Start saving until this shell exits
+    #[arg(long, value_name = "NAME", requires = "every", help_heading = "Watch")]
+    watch: Option<String>,
+    /// Set a save interval such as 30s, 15m or 1h
+    #[arg(long, requires = "watch", value_name = "INTERVAL", value_parser = parse_interval, help_heading = "Watch")]
+    every: Option<u64>,
+    /// Watch every window
+    #[arg(long, requires = "watch", help_heading = "Watch")]
+    all_windows: bool,
+    /// Show this shell's watcher
+    #[arg(long, help_heading = "Watch")]
+    watch_status: bool,
+    /// Stop this shell's watcher
+    #[arg(long, help_heading = "Watch")]
+    watch_stop: bool,
+
     /// Install or update the Pi session tracker
-    #[arg(long)]
+    #[arg(long, help_heading = "Setup")]
     install_pi_extension: bool,
+    #[arg(long, requires = "save", hide = true)]
+    window_id: Option<String>,
     #[arg(long, hide = true)]
     replay_scrollback: Option<PathBuf>,
     #[arg(long, num_args = 8, hide = true)]
@@ -258,6 +266,18 @@ mod tests {
                 window_id: None,
             })
         );
+    }
+
+    #[test]
+    fn short_flags_match_their_long_forms() {
+        for (short, long) in [
+            ("-s work", "--save work"),
+            ("-l 2", "--list 2"),
+            ("-rkn", "--restore --keep-existing --dry-run"),
+        ] {
+            let command = |args: &str| parse(args.split_whitespace().map(OsString::from)).unwrap();
+            assert_eq!(command(short), command(long));
+        }
     }
 
     #[test]

@@ -42,6 +42,11 @@ restore window geometry and confirm Ghostty's **Close Window?** sheet.
 
 ## Use
 
+Run `rz` to see the available commands. For a quick round trip, save with
+`rz -s work`, inspect the latest snapshot with `rz -l 1`, then preview the
+restore with `rz -n`. Use `rz -r` to replace the open windows or `rz -k` to
+keep them.
+
 ```sh
 rz                              # show help and available commands
 
@@ -79,10 +84,8 @@ Every output header shows the running `rz` version. Save output and `--list`
 include snapshot sizes and total storage on disk, compact agent counts, and pane
 counts per tab. `--list NUMBER` shows the saved pane bounds and creating version.
 
-Running `rz` without arguments prints help and leaves Ghostty untouched.
-Version 0.7 removes the interactive manager and the `--ui` flag. To review a
-workspace before restoring it, run `rz --session work --dry-run`. Use
-`rz --session work --keep-existing` to open it alongside your current windows.
+Version 0.7 removes the interactive manager and the `--ui` flag. Running
+`rz` without arguments prints help and leaves Ghostty untouched.
 
 ### Scrollback storage
 

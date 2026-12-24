@@ -6,9 +6,10 @@ require "socket"
 require "time"
 
 class RZ
+  require_relative "rz/output"
+  include Output
+
   VERSION = "1.0.0".freeze
-  CAPTURE = File.read(File.expand_path("../libexec/snapshot-capture.applescript", __dir__)).freeze
-  GEOMETRY = File.read(File.expand_path("../libexec/split-geometry.applescript", __dir__)).freeze
   UUID = /
     [0-9a-f]{8}            # Find a UUID inside a command or filename.
     (?:-[0-9a-f]{4}){3}    # Three four-digit groups.
@@ -30,7 +31,8 @@ class RZ
     @watchers = File.join(root, "watchers")
     @executable = File.realpath(RZ::Native.rz_executable)
     @print_applescript = ENV.fetch("RZ_PRINT_APPLESCRIPT", "") == "1"
-    @script_dir = ENV.fetch("RZ_SCRIPT_DIR", nil)
+    @ghostty = Ghostty.new
+    @layout = SplitLayout.new
 
     processes = ProcessTable.new
     @pi_tracker = PiTracker.new(@home, processes: processes)
@@ -100,7 +102,7 @@ class RZ
     validate_snapshot(snapshot)
     return preview(snapshot, keep_existing: keep_existing) if dry_run
 
-    running = keep_existing ? @sessions.discover(terminal_ttys) : []
+    running = keep_existing ? @sessions.discover(@ghostty.terminal_ttys) : []
     plan = RestorePlan.new(
       snapshot["path"],
       executable: @executable,
@@ -111,7 +113,7 @@ class RZ
     script = plan.build(snapshot)
     return puts(script) if @print_applescript
 
-    output = Shell.run("osascript", "-e", script)
+    output = @ghostty.execute(script)
     status = if keep_existing
                "Restored into new Ghostty window(s); existing windows kept"
              else
@@ -132,7 +134,7 @@ require_relative "rz/native"
 require_relative "rz/shell"
 require_relative "rz/atomic_file"
 require_relative "rz/options"
-require_relative "output"
+require_relative "rz/ghostty"
 require_relative "store"
 require_relative "summary"
 require_relative "rz/process_table"
@@ -141,5 +143,5 @@ require_relative "rz/codex_threads"
 require_relative "rz/agent_sessions"
 require_relative "capture"
 require_relative "watch"
-require_relative "layout"
+require_relative "rz/split_layout"
 require_relative "rz/restore_plan"

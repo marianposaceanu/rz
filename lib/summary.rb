@@ -33,10 +33,20 @@ class RZ
     unit == "B" ? "#{size} B" : format("%.1f %s", amount, unit)
   end
 
-  def display_time(value)
-    Time.iso8601(value).strftime("%Y-%m-%d %H:%M:%S %:z")
-  rescue StandardError
-    value
+  def layout_directions(layout)
+    return [] if layout["type"] == "leaf"
+
+    [layout["direction"]] + layout_directions(layout.fetch("first")) + layout_directions(layout.fetch("second"))
+  end
+
+  def layout_suffix(tab)
+    return "" unless tab["layout"]
+
+    directions = layout_directions(tab["layout"])
+    names = []
+    names << "left/right" if directions.include?("horizontal")
+    names << "top/bottom" if directions.include?("vertical")
+    names.empty? ? " | single pane" : " | #{names.join(" + ")}"
   end
 
   def layout_summary(snapshot)

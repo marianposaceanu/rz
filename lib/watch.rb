@@ -56,7 +56,7 @@ class RZ
   end
 
   def start_watch(name, seconds, all_windows:)
-    ghostty_version
+    @ghostty.version
     owner = Process.ppid
     marker = owner_start(owner)
     raise "could not identify the owning shell" if marker.empty?
@@ -68,7 +68,7 @@ class RZ
       raise "this shell already owns watcher #{previous["name"].inspect}; run rz --watch-status"
     end
 
-    window = all_windows ? nil : current_window_id
+    window = all_windows ? nil : @ghostty.front_window_id
     scope = all_windows ? ALL_WINDOWS : CURRENT_WINDOW
     token = SecureRandom.hex(16)
     log = File.join(@watchers, "shell-#{owner}.log")

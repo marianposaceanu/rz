@@ -18,7 +18,7 @@ class RZ::RestorePlan
     @search_path = ENV.fetch("PATH", "").split(":").reject(&:empty?)
     @duplicates = []
     @ready = keep_existing ? nil : "/tmp/ghostty-rz-#{Process.pid}-#{SecureRandom.hex(6)}.ready"
-    @lines = [RZ::GEOMETRY, "set rzGeometryFailures to 0", 'tell application "Ghostty"', "activate"]
+    @lines = [RZ::Ghostty::GEOMETRY, "set rzGeometryFailures to 0", 'tell application "Ghostty"', "activate"]
     @focus = ""
   end
 

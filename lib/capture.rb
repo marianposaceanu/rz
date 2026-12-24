@@ -1,80 +1,7 @@
 class RZ
-  HEADER = %w[window_index window_id window_name window_x window_y window_width window_height
-              tab_index tab_id tab_name tab_selected terminal_index terminal_id terminal_name
-              terminal_focused working_directory scrollback_path tty pane_x pane_y pane_width pane_height].freeze
   DIMENSIONS = %w[x y width height].freeze
-  GEOMETRY_FIELD = /_(?:x|y|width|height)\z/.freeze
-
-  MISSING_TTY = "Ghostty did not report a terminal TTY. Check that Ghostty is at least 1.4.".freeze
 
   private
-
-  def terminal_ttys
-    output = Shell.run("osascript", "-e", 'tell application "Ghostty" to get tty of every terminal')
-    output.split(", ").map do |tty|
-      raise MISSING_TTY unless tty.start_with?("/dev/")
-
-      tty.delete_prefix("/dev/")
-    end
-  end
-
-  def ghostty_version
-    Shell.run("osascript", "-e", 'tell application "Ghostty" to get version')
-  rescue StandardError
-    raise "Ghostty must be running to save a snapshot"
-  end
-
-  def current_window_id
-    id = Shell.run("osascript", "-e", 'tell application "Ghostty" to return id of first window as text')
-    raise "Ghostty has no front window" if id.empty?
-
-    id
-  end
-
-  def capture_rows(window, scrollback:)
-    script = @script_dir ? File.read(File.join(@script_dir, "snapshot-capture.applescript")) : CAPTURE
-    args = ["osascript", "-e", "#{script}\n#{GEOMETRY}", "--"]
-    args << "--no-scrollback" unless scrollback
-    args.concat(["--window-id", window]) if window
-    lines = Shell.run(*args).lines.map(&:chomp)
-    raise "unexpected Ghostty capture format" unless lines.shift == HEADER.join("\t")
-
-    if lines.empty?
-      raise "Ghostty window #{window.inspect} is no longer available" if window
-
-      raise "Ghostty has no restorable terminal surfaces"
-    end
-    rows = lines.map { |line| capture_row(line) }
-    rows.sort_by { |row| row.values_at("window_index", "tab_index", "terminal_index") }
-  end
-
-  def capture_row(line)
-    # Titles are literal, even when they start with a quote. Empty final fields may be trimmed.
-    values = line.split("\t", -1)
-    raise "malformed Ghostty capture row" unless values.size.between?(15, HEADER.size)
-
-    row = {}
-    HEADER.each_with_index do |key, index|
-      row[key] = capture_value(key, values[index].to_s)
-    end
-    row
-  end
-
-  def capture_value(key, value)
-    if key.end_with?("_index")
-      raise "invalid Ghostty capture index" unless value.match?(POSITIVE_INDEX)
-
-      value.to_i
-    elsif %w[tab_selected terminal_focused].include?(key)
-      raise "invalid Ghostty capture flag" unless %w[true false].include?(value)
-
-      value == "true"
-    elsif key.match?(GEOMETRY_FIELD)
-      Integer(value, 10) unless value.empty?
-    else
-      value
-    end
-  end
 
   def compress_scrollback(rows, staging, snapshot)
     total = stored = 0
@@ -97,12 +24,12 @@ class RZ
     snapshot["scrollback_stored_bytes"] = stored
   end
 
-  def identity(row, prefix)
+  def surface_attributes(row, prefix)
     { "index" => row["#{prefix}_index"], "id" => row["#{prefix}_id"], "name" => row["#{prefix}_name"] }
   end
 
-  def terminal(row, session)
-    pane = identity(row, "terminal")
+  def build_pane(row, session)
+    pane = surface_attributes(row, "terminal")
     pane["focused"] = row["terminal_focused"]
     pane["working_directory"] = row["working_directory"]
     pane["scrollback_file"] = row["scrollback_file"] if row["scrollback_file"]
@@ -120,7 +47,7 @@ class RZ
 
   def capture_window(rows, assignments, warnings)
     first = rows.first
-    window = identity(first, "window")
+    window = surface_attributes(first, "window")
     if first["window_x"] && first["window_y"]
       window["position"] = { "x" => first["window_x"], "y" => first["window_y"] }
     end
@@ -134,10 +61,10 @@ class RZ
 
   def capture_tab(rows, assignments, warnings)
     first = rows.first
-    tab = identity(first, "tab")
+    tab = surface_attributes(first, "tab")
     tab["selected"] = first["tab_selected"]
-    tab["terminals"] = rows.map { |row| terminal(row, assignments[row["terminal_id"]]) }
-    layout = infer_layout(tab["terminals"])
+    tab["terminals"] = rows.map { |row| build_pane(row, assignments[row["terminal_id"]]) }
+    layout = @layout.infer(tab["terminals"])
     if layout
       tab["layout"] = layout
     else
@@ -157,10 +84,10 @@ class RZ
 
   def capture_windows(snapshot, window, staging)
     scrollback = snapshot["scrollback_captured"]
-    rows = capture_rows(window, scrollback: scrollback)
+    rows = @ghostty.capture_rows(window, scrollback: scrollback)
     ttys = captured_ttys(rows)
     discovery = []
-    all_ttys = window ? terminal_ttys : ttys
+    all_ttys = window ? @ghostty.terminal_ttys : ttys
     sessions = @sessions.discover(all_ttys, captured: ttys, warnings: discovery)
     compress_scrollback(rows, staging, snapshot) if scrollback
 
@@ -192,8 +119,8 @@ class RZ
   end
 
   def save(name, current_window:, window_id:, scrollback:)
-    version = ghostty_version
-    window = current_window ? current_window_id : window_id
+    version = @ghostty.version
+    window = current_window ? @ghostty.front_window_id : window_id
     timestamp = Time.now.strftime("%Y%m%d-%H%M%S")
     id = "#{name}_#{timestamp}"
     path = File.join(@snapshots, id)

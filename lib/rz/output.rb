@@ -1,10 +1,16 @@
-class RZ
+module RZ::Output
   LABEL_PREFIX = /
     \A [A-Z0-9.]           # Start with a label character.
     [A-Z0-9. ]{0,10} [ ]{2} # Up to 11 columns followed by the two-space gutter.
   /x.freeze
 
   private
+
+  def display_time(value)
+    Time.iso8601(value).strftime("%Y-%m-%d %H:%M:%S %:z")
+  rescue StandardError
+    value
+  end
 
   def label(name, value)
     "#{name.ljust(11)}  #{value}"
@@ -15,7 +21,7 @@ class RZ
     width = (columns > 0 ? columns.clamp(5, 92) : 92) - 4
     rule = "─" * (width + 2)
     result = ["╭#{rule}╮"]
-    (["RZ v#{VERSION} :: #{title}"] + lines).each_with_index do |line, index|
+    (["RZ v#{RZ::VERSION} :: #{title}"] + lines).each_with_index do |line, index|
       result << "├#{rule}┤" if index == 1
       wrap(line, width).each do |part|
         result << "│ #{part}#{" " * [width - display_width(part), 0].max} │"

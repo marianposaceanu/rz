@@ -51,12 +51,12 @@ class RZ::RestorePlan
 
   def build_script(windows)
     @lines << "set rzExistingWindowIds to id of every window" if @ready_file
-    windows.each_with_index do |window, offset|
-      window_var = "rzWindow#{offset + 1}"
+    windows.each.with_index(1) do |window, number|
+      window_var = "rzWindow#{number}"
       selected = ""
       splits = []
       window.fetch("tabs", []).each_with_index do |tab, index|
-        suffix = "#{offset + 1}_#{index + 1}"
+        suffix = "#{number}_#{index + 1}"
         append_tab(window_var, tab, suffix, splits, first_tab: index.zero?)
         selected = "rzTab#{suffix}" if tab["selected"]
       end
@@ -76,29 +76,30 @@ class RZ::RestorePlan
   def append_tab(window, tab, suffix, splits, first_tab:)
     terminals = tab["terminals"]
     layout = tab["layout"]
-    if layout && terminal_indices(layout).sort != (1..terminals.size).to_a
+    indices = (1..terminals.size).to_a
+    if layout && terminal_indices(layout).sort != indices
       raise "invalid split layout in tab #{suffix}"
     end
 
-    terminals.each_with_index { |pane, i| configure_pane("rzConfig#{suffix}_#{i + 1}", pane) }
+    terminals.each.with_index(1) { |pane, number| configure_pane("rzConfig#{suffix}_#{number}", pane) }
     first = layout ? first_terminal(layout) : 1
     config = "rzConfig#{suffix}_#{first}"
-    var = "rzTab#{suffix}"
+    tab_var = "rzTab#{suffix}"
     if first_tab
       @lines << "set #{window} to new window with configuration #{config}"
-      @lines << "set #{var} to selected tab of #{window}"
+      @lines << "set #{tab_var} to selected tab of #{window}"
     else
-      @lines << "set #{var} to new tab in #{window} with configuration #{config}"
+      @lines << "set #{tab_var} to new tab in #{window} with configuration #{config}"
     end
     terminal = "rzTerminal#{suffix}_#{first}"
-    @lines << "set #{terminal} to focused terminal of #{var}"
-    splits << "select tab #{var}"
+    @lines << "set #{terminal} to focused terminal of #{tab_var}"
+    splits << "select tab #{tab_var}"
     if layout
       append_split(splits, layout, suffix)
     else
-      2.upto(terminals.size) do |i|
-        splits << "set rzTerminal#{suffix}_#{i} to split #{terminal} " \
-                  "direction right with configuration rzConfig#{suffix}_#{i}"
+      indices.drop(1).each do |number|
+        splits << "set rzTerminal#{suffix}_#{number} to split #{terminal} " \
+                  "direction right with configuration rzConfig#{suffix}_#{number}"
       end
     end
     title = tab["name"].to_s
@@ -135,15 +136,16 @@ class RZ::RestorePlan
   def append_split(lines, node, suffix)
     return if node["type"] == "leaf"
 
-    first = "rzTerminal#{suffix}_#{first_terminal(node["first"])}"
-    index = first_terminal(node["second"])
+    first_node, second_node = node.values_at("first", "second")
+    first = "rzTerminal#{suffix}_#{first_terminal(first_node)}"
+    index = first_terminal(second_node)
     second = "rzTerminal#{suffix}_#{index}"
     direction = node["direction"] == "horizontal" ? "right" : "down"
     lines << "set #{second} to split #{first} direction #{direction} with configuration rzConfig#{suffix}_#{index}"
     args = "#{first}, #{second}, rzTab#{suffix}, #{node["first_size"]}, #{node["total_size"]}, \"#{direction}\""
     lines << "if not my rzResizeSplit(#{args}) then set rzGeometryFailures to rzGeometryFailures + 1"
-    append_split(lines, node["first"], suffix)
-    append_split(lines, node["second"], suffix)
+    append_split(lines, first_node, suffix)
+    append_split(lines, second_node, suffix)
   end
 
   def append_geometry(window)
@@ -159,12 +161,11 @@ class RZ::RestorePlan
     @lines << "set position of front window to #{origin}"
     @lines << "if (size of front window) is not #{dimensions} then set rzGeometryFailures to rzGeometryFailures + 1"
     @lines << "if (position of front window) is not #{origin} then set rzGeometryFailures to rzGeometryFailures + 1"
-    @lines << "end tell"
-    @lines << "end tell"
+    @lines << "end tell\nend tell"
   end
 
   def applescript_string(value)
-    escaped = value.gsub(/[\\"]/) { |c| "\\#{c}" }.tr("\r\n", " ")
+    escaped = value.gsub(/[\\"]/) { |char| "\\#{char}" }.tr("\r\n", " ")
     "\"#{escaped}\""
   end
 
@@ -212,24 +213,26 @@ class RZ::RestorePlan
 
   def resume_command(pane)
     shell = "exec /bin/zsh -l"
-    agent = RZ::SESSION_FIELDS.keys.find { |name| pane[RZ::SESSION_FIELDS[name]] }
+    agent, field = RZ::SESSION_FIELDS.find { |_name, key| pane[key] }
     return shell unless agent
 
-    id = pane[RZ::SESSION_FIELDS[agent]]
+    id = pane[field]
+    quoted_id = shell_quote(id)
     duplicate = @running_sessions.any? { |session| session["agent"] == agent && session["session_id"] == id }
     if duplicate
       unit = agent == "amp" ? "thread" : "session"
       message = "#{agent.capitalize} #{unit} already running"
       @warnings << "#{message}; opened a shell: #{id}"
-      return "/usr/bin/printf '\\n[rz] #{message}: %s\\n' #{shell_quote(id)}; #{shell}"
+      return "/usr/bin/printf '\\n[rz] #{message}: %s\\n' #{quoted_id}; #{shell}"
     end
     binary = agent_binary(agent)
-    if agent == "pi" && pane["pi_session_file"]
-      file = shell_quote(pane["pi_session_file"])
+    pi_file = pane["pi_session_file"]
+    if agent == "pi" && pi_file
+      file = shell_quote(pi_file)
       return "if [ -f #{file} ]; then exec #{binary} --session #{file}; " \
              "else /usr/bin/printf '\\n[rz] Pi session file missing: %s\\n' #{file}; #{shell}; fi"
     end
-    "exec #{binary} #{RESUME_ACTIONS.fetch(agent)} #{shell_quote(id)}"
+    "exec #{binary} #{RESUME_ACTIONS.fetch(agent)} #{quoted_id}"
   end
 
   def append_close_existing_windows

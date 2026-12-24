@@ -1,15 +1,12 @@
+require "tempfile"
+
 module RZ::AtomicFile
   def self.write(path, data)
-    temp = "#{path}.#{SecureRandom.hex(8)}.tmp"
-    begin
-      File.open(temp, "wx", 0600) do |file|
-        file.write(data)
-        file.flush
-        file.fsync
-      end
-      File.rename(temp, path)
-    ensure
-      File.unlink(temp) if File.exist?(temp)
+    Tempfile.create(".rz-", File.dirname(path)) do |file|
+      file.write(data)
+      file.flush
+      file.fsync
+      File.rename(file.path, path)
     end
   end
 end

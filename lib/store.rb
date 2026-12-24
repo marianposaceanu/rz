@@ -1,17 +1,15 @@
+require "find"
+
 class RZ
   SNAPSHOT_VERSION = 1
 
   private
 
   def disk_size(path)
-    stat = File.lstat(path)
-    return 0 if stat.symlink?
-
-    total = stat.blocks * 512
-    if stat.directory?
-      Dir.children(path).each { |name| total += disk_size(File.join(path, name)) }
+    Find.find(path, ignore_error: false).sum do |entry|
+      stat = File.lstat(entry)
+      stat.symlink? ? 0 : stat.blocks * 512
     end
-    total
   end
 
   def read_entry(path)

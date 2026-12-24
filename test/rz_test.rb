@@ -71,6 +71,12 @@ class RZTest < Minitest::Test
     end
   end
 
+  def test_options_distinguish_attached_values_from_missing_values
+    save("--no-scrollback")
+    assert_equal cli("-l", "1"), cli("-l=1")
+    assert_includes cli("--session", "--keep-existing", success: false), "missing value for --session"
+  end
+
   def test_duration_spellings
     { "2.days" => "2 days", "2weeks" => "14 days", "12h" => "12 hours", ".5h" => "30 minutes",
       "1.5.hours" => "90 minutes", "1.5" => "2 seconds", "1h 30m" => "90 minutes",
@@ -125,12 +131,36 @@ class RZTest < Minitest::Test
     assert_equal "outside", File.read(external)
   end
 
+  def test_snapshot_is_private_and_disk_usage_ignores_symlinks
+    snapshot = save("--no-scrollback")
+    directory = File.join(@root, "snapshots", snapshot["id"])
+    assert_equal 0700, File.stat(directory).mode & 0777
+    assert_equal 0600, File.stat(File.join(directory, "state.json")).mode & 0777
+    history = File.join(directory, "scrollback")
+    link = File.join(history, "link")
+    File.symlink(write("outside", "a" * 100_000), link)
+    listing = cli("--list")
+    File.binwrite(File.join(@root, "outside"), "b" * 200_000)
+    assert_equal listing, cli("--list")
+  end
+
   def test_failed_capture_never_publishes_partial_data
     ["wrong header", HEADER.join("\t"), [HEADER, row(1).take(15)].map { |r| r.join("\t") }.join("\n")].each do |tsv|
       write("rows", tsv)
       cli("--save", "broken", success: false)
       assert_empty Dir.children(File.join(@root, "snapshots"))
     end
+  end
+
+  def test_unrestorable_snapshots_fail_before_generating_a_script
+    record = { version: 1, id: "incomplete", saved_at: "2026-01-01T00:00:00Z" }
+    path = "snapshots/incomplete/state.json"
+    write(path, record.merge(version: 2))
+    assert_includes cli("-r", success: false), "unsupported snapshot version 2"
+    write(path, record.merge(windows: []))
+    assert_includes cli("-n", success: false), "snapshot has no windows"
+    write(path, record.merge(windows: [{ tabs: [] }]))
+    assert_includes cli("-l1", success: false), "snapshot has an empty window"
   end
 
   def test_nested_splits_focus_and_quoting

@@ -221,33 +221,18 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
-    pub fn key(&self) -> SessionKey {
-        SessionKey {
+    pub fn key(&self) -> SessionRef<'_> {
+        SessionRef {
             agent: self.agent,
-            id: self.session_id.clone(),
+            id: &self.session_id,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SessionKey {
-    pub agent: Agent,
-    pub id: String,
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionRef<'a> {
     pub agent: Agent,
     pub id: &'a str,
-}
-
-impl SessionRef<'_> {
-    pub fn key(self) -> SessionKey {
-        SessionKey {
-            agent: self.agent,
-            id: self.id.to_owned(),
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

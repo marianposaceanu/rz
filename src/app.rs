@@ -15,8 +15,9 @@ use tempfile::Builder;
 use crate::{
     agents,
     cli::{self, Command, RestoreOptions, SaveOptions},
-    command, ghostty,
-    model::{Agent, CaptureRow, SNAPSHOT_VERSION, Scope, Snapshot},
+    command,
+    ghostty::{self, RestoreMode},
+    model::{Agent, AgentSession, CaptureRow, SNAPSHOT_VERSION, Scope, Snapshot},
     pi, storage,
     store::{SnapshotEntry, SnapshotStore},
     tui,
@@ -214,32 +215,19 @@ impl App {
             print_restore_preview(snapshot, snapshot_dir, options.close_existing);
             return Ok(());
         }
-        let ready_file = if options.close_existing {
-            Some(PathBuf::from(format!(
+        let running;
+        let mode = if options.close_existing {
+            let path = format!(
                 "/tmp/ghostty-rz-{}-{}.ready",
                 std::process::id(),
                 random_hex(6)?
-            )))
+            );
+            RestoreMode::Replace(path.into())
         } else {
-            None
+            running = agents::running_sessions(&self.home, &ghostty::terminal_ttys()?, None)?.0;
+            RestoreMode::Keep(running.iter().map(AgentSession::key).collect())
         };
-        let running_sessions = if options.close_existing {
-            HashSet::new()
-        } else {
-            agents::running_sessions(&self.home, &ghostty::terminal_ttys()?, None)?
-                .0
-                .into_iter()
-                .map(|session| session.key())
-                .collect()
-        };
-        let plan = ghostty::restore_script(
-            snapshot,
-            snapshot_dir,
-            &running_sessions,
-            &self.home,
-            options.close_existing,
-            ready_file.as_deref(),
-        )?;
+        let plan = ghostty::restore_script(snapshot, snapshot_dir, &self.home, &mode)?;
         if env::var("RZ_PRINT_APPLESCRIPT").as_deref() == Ok("1") {
             println!("{}", plan.script);
             return Ok(());

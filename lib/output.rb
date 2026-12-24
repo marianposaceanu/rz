@@ -1,4 +1,4 @@
-class Rz
+class RZ
   LABEL_PREFIX = /
     \A [A-Z0-9.]           # Start with a label character.
     [A-Z0-9. ]{0,10} [ ]{2} # Up to 11 columns followed by the two-space gutter.
@@ -11,7 +11,7 @@ class Rz
   end
 
   def box(title, lines, error: false)
-    columns = Platform.rz_columns(error ? 2 : 1)
+    columns = RZ::Native.rz_columns(error ? 2 : 1)
     width = (columns > 0 ? columns.clamp(5, 92) : 92) - 4
     rule = "─" * (width + 2)
     result = ["╭#{rule}╮"]
@@ -33,7 +33,7 @@ class Rz
   def display_width(text)
     return text.bytesize if text.ascii_only?
 
-    text.each_char.sum { |char| [Platform.wcwidth(char.ord), 0].max }
+    text.each_char.sum { |char| [RZ::Native.wcwidth(char.ord), 0].max }
   end
 
   def wrap(text, width)

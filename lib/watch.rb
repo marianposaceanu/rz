@@ -1,4 +1,4 @@
-class Rz
+class RZ
   WATCH_TOKEN = /\A[0-9a-f]{32}\z/.freeze
   MIN_WATCH_SECONDS = 10
   CURRENT_WINDOW = "current-window".freeze
@@ -17,7 +17,7 @@ class Rz
   end
 
   def owner_start(pid)
-    probe("ps", "-p", pid.to_s, "-o", "lstart=")
+    Shell.probe("ps", "-p", pid.to_s, "-o", "lstart=")
   end
 
   def owner_alive?(pid, marker)
@@ -40,7 +40,7 @@ class Rz
     return false unless token.match?(WATCH_TOKEN)
     return false unless owner_alive?(Process.ppid, state["owner_started_at"])
 
-    command_line = probe("ps", "-ww", "-p", pid.to_s, "-o", "command=")
+    command_line = Shell.probe("ps", "-ww", "-p", pid.to_s, "-o", "command=")
     command_line.include?("--watch-worker #{token} ")
   end
 
@@ -91,7 +91,7 @@ class Rz
         in: "/dev/null", out: file, err: file, pgroup: true
       )
     end
-    atomic_write(path, JSON.pretty_generate(state))
+    AtomicFile.write(path, JSON.pretty_generate(state))
 
     lines = [
       label("NAME", name),
@@ -144,7 +144,7 @@ class Rz
     raise "invalid watcher arguments" unless args.size == 8
 
     token, name, seconds, owner, marker, scope, window, path = args
-    validate_name(name)
+    Options.validate_name!(name)
     owner = Integer(owner, 10)
     seconds = Integer(seconds, 10)
     expected_scope = window == "-" ? ALL_WINDOWS : CURRENT_WINDOW
@@ -166,13 +166,13 @@ class Rz
 
         state["last_attempt_at"] = Time.now.iso8601(6)
         state.delete("last_error")
-        atomic_write(path, JSON.pretty_generate(state))
+        AtomicFile.write(path, JSON.pretty_generate(state))
 
         success = system(*save_command)
         record_watch_result(state, name, seconds, success: success)
         break unless owns_watch?(path, token)
 
-        atomic_write(path, JSON.pretty_generate(state))
+        AtomicFile.write(path, JSON.pretty_generate(state))
         break unless wait_for_next_save(seconds, owner, marker)
       end
     ensure

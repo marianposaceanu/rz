@@ -1,4 +1,4 @@
-class Rz
+class RZ
   CODEX_HELPERS = %w[exec e app-server mcp-server debug login logout].freeze
   CODEX_TOLERANCE_SECONDS = 10
   CODEX_RESUME = /\bresume\s+(#{UUID})/i.freeze
@@ -33,7 +33,7 @@ class Rz
 
   def open_rollout(pid)
     files = []
-    probe("lsof", "-nP", "-p", pid.to_s).each_line do |line|
+    Shell.probe("lsof", "-nP", "-p", pid.to_s).each_line do |line|
       match = CODEX_ROLLOUT.match(line)
       next unless match
 
@@ -87,7 +87,7 @@ class Rz
       FROM threads
       WHERE archived = 0 AND (updated_at >= #{since - CODEX_TOLERANCE_SECONDS}#{live})
     SQL
-    data = probe("/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1500", database, query)
+    data = Shell.probe("/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1500", database, query)
     return [] if data.empty?
 
     threads = JSON.parse(data).select do |thread|

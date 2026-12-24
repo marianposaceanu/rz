@@ -7,7 +7,7 @@ require "timeout"
 
 # Exercise the compiled program, including the native adapter. Never invoke
 # Ghostty or inspect the developer's conversations, windows or watcher files.
-class RzTest < Minitest::Test
+class RZTest < Minitest::Test
   RZ = File.expand_path("../target/rz", __dir__)
   HEADER = %w[window_index window_id window_name window_x window_y window_width window_height
               tab_index tab_id tab_name tab_selected terminal_index terminal_id terminal_name

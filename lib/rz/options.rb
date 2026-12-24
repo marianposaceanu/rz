@@ -1,4 +1,4 @@
-class Rz
+class RZ::Options
   HELP = <<~TEXT.freeze
     Save and restore native Ghostty workspaces on macOS
 
@@ -52,7 +52,6 @@ class Rz
     "clean" => %w[dry-run]
   }.freeze
   SNAPSHOT_NAME = /\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/.freeze
-  POSITIVE_INDEX = /\A[1-9]\d*\z/.freeze
   DURATION_PART = /
     \A                      # Consume the next part from the start of the remaining input.
     (\d+(?:\.\d+)?|\.\d+)   # Whole or fractional amount, including .5.
@@ -71,70 +70,65 @@ class Rz
     "y" => 31557600, "yr" => 31557600, "year" => 31557600
   }.freeze
 
-  def run(argv)
-    return watch_worker(argv.drop(1)) if argv.first == "--watch-worker"
+  def self.validate_name!(name)
+    return if name.match?(SNAPSHOT_NAME)
 
-    options = parse_options(argv)
-    return puts(HELP) if options.empty? || options.key?("help")
-    return puts("rz #{VERSION}") if options.key?("version")
+    raise "invalid snapshot name #{name.inspect}; use letters, numbers, dot, underscore, or dash"
+  end
 
-    action = (options.keys & ACTIONS).first || "restore"
-    validate_options(action, options)
-    dispatch(action, options)
-  rescue StandardError => error
-    box("ERROR", [error.message], error: true)
-    exit 1
+  attr_reader :action
+
+  def initialize(argv)
+    @values = parse(argv)
+    @action = selected_action
+    validate! unless %w[help version].include?(@action)
+  end
+
+  def [](key)
+    @values[key]
+  end
+
+  def flag?(key)
+    @values.key?(key)
+  end
+
+  def snapshot_number
+    value = @values["list"]
+    return 0 if value.empty?
+    raise "use a number shown by rz --list" unless value.match?(RZ::POSITIVE_INDEX)
+
+    value.to_i
+  end
+
+  def cleanup_age
+    age = @values["clean"]
+    duration(age.empty? ? "7d" : age, minimum: 1)
+  end
+
+  def watch_interval
+    raise "--watch requires --every" unless @values.key?("every")
+
+    duration(@values["every"], minimum: RZ::MIN_WATCH_SECONDS)
   end
 
   private
 
-  def validate_options(action, options)
-    allowed = ACTION_OPTIONS.fetch(action, [])
-    invalid = options.keys - allowed - [action]
-    raise "cannot use --#{invalid.first} with --#{action}" unless invalid.empty?
+  def selected_action
+    return "help" if @values.empty? || flag?("help")
+    return "version" if flag?("version")
 
-    other_window = options.key?("window-id") || options.key?("all-windows")
-    raise "choose only one window selector" if options.key?("current-window") && other_window
+    (@values.keys & ACTIONS).first || "restore"
   end
 
-  def dispatch(action, options)
-    value = options[action]
-    dry_run = options.key?("dry-run")
+  def validate!
+    allowed = ACTION_OPTIONS.fetch(@action, [])
+    invalid = @values.keys - allowed - [@action]
+    raise "cannot use --#{invalid.first} with --#{@action}" unless invalid.empty?
 
-    case action
-    when "list"
-      if !value.empty? && !value.match?(POSITIVE_INDEX)
-        raise "use a number shown by rz --list"
-      end
+    other_window = flag?("window-id") || flag?("all-windows")
+    raise "choose only one window selector" if flag?("current-window") && other_window
 
-      list(value.to_i)
-    when "clean"
-      age = duration(value.empty? ? "7d" : value, minimum: 1)
-      clean(age, dry_run: dry_run)
-    when "install-pi-extension"
-      install_pi
-    when "replay-scrollback"
-      failed = Platform.rz_replay(value, value.end_with?(".lz4") ? 1 : 0)
-      raise "could not replay saved scrollback" unless failed.zero?
-    when "save"
-      validate_name(value)
-      save(
-        value,
-        current_window: options.key?("current-window"),
-        window_id: options["window-id"],
-        scrollback: !options.key?("no-scrollback")
-      )
-    when "watch"
-      validate_name(value)
-      raise "--watch requires --every" unless options.key?("every")
-
-      interval = duration(options["every"], minimum: MIN_WATCH_SECONDS)
-      start_watch(value, interval, all_windows: options.key?("all-windows"))
-    when "watch-status", "watch-stop"
-      watch_status(stop: action == "watch-stop")
-    when "restore"
-      restore(options["session"], dry_run: dry_run, keep_existing: options.key?("keep-existing"))
-    end
+    RZ::Options.validate_name!(@values[@action]) if %w[save watch].include?(@action)
   end
 
   def duration(value, minimum:)
@@ -158,7 +152,7 @@ class Rz
     seconds.round
   end
 
-  def parse_options(argv)
+  def parse(argv)
     options = {}
     args = argv.dup
     until args.empty?
@@ -192,11 +186,5 @@ class Rz
 
     remaining.unshift("-#{suffix}")
     [name, nil]
-  end
-
-  def validate_name(name)
-    return if name.match?(SNAPSHOT_NAME)
-
-    raise "invalid snapshot name #{name.inspect}; use letters, numbers, dot, underscore, or dash"
   end
 end

@@ -1,11 +1,4 @@
-class Rz
-  FIELDS = {
-    "codex" => "codex_session_id",
-    "amp" => "amp_thread_id",
-    "claude" => "claude_session_id",
-    "pi" => "pi_session_id"
-  }.freeze
-
+class RZ
   private
 
   def tabs(snapshot)
@@ -56,7 +49,7 @@ class Rz
 
   def session_summary(terminals, include_empty:)
     parts = []
-    FIELDS.each do |agent, key|
+    SESSION_FIELDS.each do |agent, key|
       n = terminals.count { |pane| pane[key] }
       parts << "#{agent.capitalize} #{n}" if include_empty || n > 0
     end
@@ -116,7 +109,7 @@ class Rz
       label("WINDOWS", windows)
     ]
     terminals = panes(snapshot)
-    FIELDS.each do |agent, key|
+    SESSION_FIELDS.each do |agent, key|
       ids = terminals.map { |pane| pane[key] }.compact
       unit = agent == "amp" ? "thread" : "session"
       lines << label(agent.upcase, ids.empty? ? "none" : count(ids.size, unit))
@@ -183,6 +176,6 @@ class Rz
     if frame
       lines << label("BOUNDS", "#{frame["width"]}x#{frame["height"]} at #{frame["x"]},#{frame["y"]}")
     end
-    FIELDS.each { |agent, key| lines << label(agent.upcase, pane[key]) if pane[key] }
+    SESSION_FIELDS.each { |agent, key| lines << label(agent.upcase, pane[key]) if pane[key] }
   end
 end

@@ -1,4 +1,4 @@
-class Rz
+class RZ
   SNAPSHOT_VERSION = 1
 
   private

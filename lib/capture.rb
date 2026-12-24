@@ -1,4 +1,4 @@
-class Rz
+class RZ
   HEADER = %w[window_index window_id window_name window_x window_y window_width window_height
               tab_index tab_id tab_name tab_selected terminal_index terminal_id terminal_name
               terminal_focused working_directory scrollback_path tty pane_x pane_y pane_width pane_height].freeze
@@ -8,13 +8,13 @@ class Rz
   private
 
   def ghostty_version
-    command("osascript", "-e", 'tell application "Ghostty" to get version')
+    Shell.run("osascript", "-e", 'tell application "Ghostty" to get version')
   rescue StandardError
     raise "Ghostty must be running to save a snapshot"
   end
 
   def current_window_id
-    id = command("osascript", "-e", 'tell application "Ghostty" to return id of first window as text')
+    id = Shell.run("osascript", "-e", 'tell application "Ghostty" to return id of first window as text')
     raise "Ghostty has no front window" if id.empty?
 
     id
@@ -25,7 +25,7 @@ class Rz
     args = ["osascript", "-e", "#{script}\n#{GEOMETRY}", "--"]
     args << "--no-scrollback" unless scrollback
     args.concat(["--window-id", window]) if window
-    lines = command(*args).lines.map(&:chomp)
+    lines = Shell.run(*args).lines.map(&:chomp)
     raise "unexpected Ghostty capture format" unless lines.shift == HEADER.join("\t")
 
     if lines.empty?
@@ -75,7 +75,7 @@ class Rz
       file = format("scrollback/window-%02d-tab-%02d-terminal-%02d.txt.lz4",
                     row["window_index"], row["tab_index"], row["terminal_index"])
       destination = File.join(staging, file)
-      result = Platform.rz_compress(source, destination)
+      result = RZ::Native.rz_compress(source, destination)
       raise "failed to compress scrollback" unless result.zero?
 
       total += File.size(source)
@@ -98,7 +98,7 @@ class Rz
     if session
       agent = session["agent"]
       pane["working_directory"] = session["cwd"] if agent == "pi" || row["working_directory"].empty?
-      pane[FIELDS.fetch(agent)] = session["session_id"]
+      pane[SESSION_FIELDS.fetch(agent)] = session["session_id"]
       pane["pi_session_file"] = session["session_file"] if agent == "pi"
     end
     if DIMENSIONS.all? { |key| row["pane_#{key}"] }
@@ -173,7 +173,7 @@ class Rz
 
   def record_sessions(snapshot, sessions)
     by_agent = sessions.group_by { |session| session["agent"] }
-    FIELDS.each_key do |agent|
+    SESSION_FIELDS.each_key do |agent|
       group = by_agent.fetch(agent, []).sort_by { |session| session["tty"] }
       unit = agent == "amp" ? "threads" : "sessions"
       snapshot["detected_#{agent}_#{unit}"] = group.uniq { |session| session["session_id"] }
@@ -225,7 +225,7 @@ class Rz
       Dir.mkdir(File.join(staging, "scrollback"))
       capture_windows(snapshot, window, staging)
       snapshot["saved_at"] = Time.now.iso8601(6)
-      atomic_write(File.join(staging, "state.json"), JSON.pretty_generate(snapshot))
+      AtomicFile.write(File.join(staging, "state.json"), JSON.pretty_generate(snapshot))
       File.rename(staging, path)
     ensure
       FileUtils.remove_entry(staging) if File.directory?(staging)

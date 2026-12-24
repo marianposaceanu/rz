@@ -1,4 +1,4 @@
-class Rz
+class RZ
   SPLIT_AXES = {
     "horizontal" => %w[x width y height],
     "vertical" => %w[y height x width]

@@ -1,4 +1,4 @@
-class Rz
+class RZ
   UUID = /
     [0-9a-f]{8}            # Find a UUID inside a command or filename.
     (?:-[0-9a-f]{4}){3}    # Three four-digit groups.
@@ -22,7 +22,7 @@ class Rz
   private
 
   def terminal_ttys
-    output = command("osascript", "-e", 'tell application "Ghostty" to get tty of every terminal')
+    output = Shell.run("osascript", "-e", 'tell application "Ghostty" to get tty of every terminal')
     output.split(", ").map do |tty|
       raise MISSING_TTY unless tty.start_with?("/dev/")
 
@@ -31,7 +31,7 @@ class Rz
   end
 
   def started_at(pid)
-    elapsed = probe("ps", "-o", "etime=", "-p", pid.to_s)
+    elapsed = Shell.probe("ps", "-o", "etime=", "-p", pid.to_s)
     parts = ELAPSED_TIME.match(elapsed)
     return unless parts
 
@@ -41,7 +41,7 @@ class Rz
 
   def processes(ttys)
     jobs = []
-    output = command("ps", "-axwwo", "pid=,tty=,stat=,command=")
+    output = Shell.run("ps", "-axwwo", "pid=,tty=,stat=,command=")
     output.each_line do |line|
       fields = PROCESS_ROW.match(line)
       next unless fields
@@ -51,7 +51,7 @@ class Rz
 
       executable, subcommand = command_line.split
       agent = File.basename(executable)
-      next unless FIELDS.key?(agent)
+      next unless SESSION_FIELDS.key?(agent)
       next if agent == "codex" && CODEX_HELPERS.include?(subcommand)
 
       job = {
@@ -62,7 +62,7 @@ class Rz
         "foreground" => status.include?("+")
       }
       if agent != "pi"
-        cwd = probe("lsof", "-nP", "-a", "-p", pid, "-d", "cwd", "-Fn")
+        cwd = Shell.probe("lsof", "-nP", "-a", "-p", pid, "-d", "cwd", "-Fn")
         job["cwd"] = cwd[CWD_RECORD, 1]
       end
       jobs << job
@@ -104,7 +104,7 @@ class Rz
 
   def amp_id(pid)
     ids = []
-    probe("lsof", "-nP", "-p", pid.to_s, "-Fn").each_line do |line|
+    Shell.probe("lsof", "-nP", "-p", pid.to_s, "-Fn").each_line do |line|
       next unless line.include?("/.cache/amp/logs/threads/")
 
       ids << line[AMP_THREAD] if line.rstrip.end_with?(".log")

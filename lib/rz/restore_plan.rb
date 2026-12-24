@@ -1,40 +1,4 @@
-class Rz
-  private
-
-  def restore(selector, dry_run:, keep_existing:)
-    snapshot = resolve(selector)
-    validate_snapshot(snapshot)
-    return preview(snapshot, keep_existing: keep_existing) if dry_run
-
-    running = keep_existing ? running_sessions(terminal_ttys) : []
-    plan = RestorePlan.new(
-      snapshot["path"],
-      executable: @executable,
-      home: @home,
-      keep_existing: keep_existing,
-      running: running
-    )
-    script = plan.build(snapshot)
-    return puts(script) if @print_applescript
-
-    output = command("osascript", "-e", script)
-    status = if keep_existing
-               "Restored into new Ghostty window(s); existing windows kept"
-             else
-               "Restored; previous Ghostty window(s) scheduled to close"
-             end
-    lines = [
-      label("SNAPSHOT", snapshot["id"]),
-      label("LAYOUT", layout_summary(snapshot)),
-      label("STATUS", status)
-    ]
-    plan.duplicates.uniq.each { |text| lines << label("WARNING", text) }
-    lines << label("WARNING", output) unless output.empty?
-    box("WORKSPACE RESTORED", lines)
-  end
-end
-
-class RestorePlan
+class RZ::RestorePlan
   SHELL_WORD = /\A[a-zA-Z0-9_.+@\/-]+\z/.freeze
   RESUME_ACTIONS = {
     "codex" => "resume",
@@ -54,7 +18,7 @@ class RestorePlan
     @search_path = ENV.fetch("PATH", "").split(":").reject(&:empty?)
     @duplicates = []
     @ready = keep_existing ? nil : "/tmp/ghostty-rz-#{Process.pid}-#{SecureRandom.hex(6)}.ready"
-    @lines = [Rz::GEOMETRY, "set rzGeometryFailures to 0", 'tell application "Ghostty"', "activate"]
+    @lines = [RZ::GEOMETRY, "set rzGeometryFailures to 0", 'tell application "Ghostty"', "activate"]
     @focus = ""
   end
 
@@ -75,7 +39,7 @@ class RestorePlan
       @lines << "select tab #{selected}" unless selected.empty?
     end
     @lines << "focus #{@focus}" unless @focus.empty?
-    append_close_existing_windows(@lines, @ready) if @ready
+    append_close_existing_windows if @ready
     @lines << "end tell"
     @lines << 'if rzGeometryFailures > 0 then return "Window or pane bounds could not be matched for " ' \
               '& rzGeometryFailures & " adjustment(s); display or size limits may apply."'
@@ -88,11 +52,11 @@ class RestorePlan
   def append_tab(window, tab, suffix, splits, first_tab:)
     terminals = tab["terminals"]
     layout = tab["layout"]
-    if layout && leaves(layout).sort != (1..terminals.size).to_a
+    if layout && terminal_indices(layout).sort != (1..terminals.size).to_a
       raise "invalid split layout in tab #{suffix}"
     end
 
-    terminals.each_with_index { |pane, i| configure("rzConfig#{suffix}_#{i + 1}", pane) }
+    terminals.each_with_index { |pane, i| configure_pane("rzConfig#{suffix}_#{i + 1}", pane) }
     first = layout ? first_terminal(layout) : 1
     config = "rzConfig#{suffix}_#{first}"
     var = "rzTab#{suffix}"
@@ -124,11 +88,11 @@ class RestorePlan
     @focus = focus if tab["selected"]
   end
 
-  def leaves(node)
+  def terminal_indices(node)
     return [node.fetch("terminal")] if node["type"] == "leaf"
     raise "invalid split layout" unless valid_split?(node)
 
-    leaves(node.fetch("first")) + leaves(node.fetch("second"))
+    terminal_indices(node.fetch("first")) + terminal_indices(node.fetch("second"))
   end
 
   def valid_split?(node)
@@ -180,25 +144,26 @@ class RestorePlan
     "\"#{escaped}\""
   end
 
-  def quote(value)
+  def shell_quote(value)
     "'" + value.gsub("'") { "'\\''" } + "'"
   end
 
-  def word(value)
-    value.match?(SHELL_WORD) ? value : quote(value)
+  def shell_word(value)
+    value.match?(SHELL_WORD) ? value : shell_quote(value)
   end
 
-  def configure(variable, pane)
+  def configure_pane(variable, pane)
     cwd = pane["working_directory"].to_s
     cwd = @home if cwd.empty?
-    commands = ["/usr/bin/printf '\\033]7;kitty-shell-cwd://%s%s\\007' #{quote(Socket.gethostname)} #{quote(cwd)}"]
-    commands << "until [ -e #{quote(@ready)} ]; do /bin/sleep 0.1; done" if @ready
+    host = shell_quote(Socket.gethostname)
+    commands = ["/usr/bin/printf '\\033]7;kitty-shell-cwd://%s%s\\007' #{host} #{shell_quote(cwd)}"]
+    commands << "until [ -e #{shell_quote(@ready)} ]; do /bin/sleep 0.1; done" if @ready
     history = scrollback_command(pane["scrollback_file"])
     commands << history if history
-    commands << resume(pane)
+    commands << resume_command(pane)
 
     script = commands.join("; ")
-    shell = "/bin/zsh -lc #{quote(script)}"
+    shell = "/bin/zsh -lc #{shell_quote(script)}"
     @lines << "set #{variable} to new surface configuration"
     @lines << "set initial working directory of #{variable} to #{applescript_string(cwd)}"
     @lines << "set command of #{variable} to #{applescript_string(shell)}"
@@ -211,36 +176,36 @@ class RestorePlan
     file = File.join(@directory, relative_path)
     return unless File.file?(file)
 
-    reader = file.end_with?(".lz4") ? "#{word(@executable)} --replay-scrollback" : "/bin/cat --"
-    "#{reader} #{quote(file)}"
+    reader = file.end_with?(".lz4") ? "#{shell_word(@executable)} --replay-scrollback" : "/bin/cat --"
+    "#{reader} #{shell_quote(file)}"
   end
 
   def agent_binary(agent)
     paths = @search_path.map { |directory| File.join(directory, agent) }
     path = paths.find { |candidate| File.file?(candidate) && File.executable?(candidate) }
-    word(path || agent)
+    shell_word(path || agent)
   end
 
-  def resume(pane)
+  def resume_command(pane)
     shell = "exec /bin/zsh -l"
-    agent = Rz::FIELDS.keys.find { |name| pane[Rz::FIELDS[name]] }
+    agent = RZ::SESSION_FIELDS.keys.find { |name| pane[RZ::SESSION_FIELDS[name]] }
     return shell unless agent
 
-    id = pane[Rz::FIELDS[agent]]
+    id = pane[RZ::SESSION_FIELDS[agent]]
     duplicate = @running.any? { |session| session["agent"] == agent && session["session_id"] == id }
     if duplicate
       unit = agent == "amp" ? "thread" : "session"
       message = "#{agent.capitalize} #{unit} already running"
       @duplicates << "#{message}; opened a shell: #{id}"
-      return "/usr/bin/printf '\\n[rz] #{message}: %s\\n' #{quote(id)}; #{shell}"
+      return "/usr/bin/printf '\\n[rz] #{message}: %s\\n' #{shell_quote(id)}; #{shell}"
     end
     binary = agent_binary(agent)
     if agent == "pi" && pane["pi_session_file"]
-      file = quote(pane["pi_session_file"])
+      file = shell_quote(pane["pi_session_file"])
       return "if [ -f #{file} ]; then exec #{binary} --session #{file}; " \
              "else /usr/bin/printf '\\n[rz] Pi session file missing: %s\\n' #{file}; #{shell}; fi"
     end
-    "exec #{binary} #{RESUME_ACTIONS.fetch(agent)} #{quote(id)}"
+    "exec #{binary} #{RESUME_ACTIONS.fetch(agent)} #{shell_quote(id)}"
   end
 
   # Run after the caller exits so a closing window cannot interrupt rz.
@@ -269,20 +234,20 @@ class RestorePlan
     end try
   APPLESCRIPT
 
-  def append_close_existing_windows(lines, ready_file)
-    ready_path = quote(ready_file)
+  def append_close_existing_windows
+    ready_path = shell_quote(@ready)
     ready_command = "/usr/bin/touch -- #{ready_path}; /bin/sleep 5; /bin/rm -f -- #{ready_path}"
     helper_action = "do shell script #{applescript_string(ready_command)}"
 
-    lines << 'set rzCloseScript to "delay 1" & linefeed & "tell application \\"Ghostty\\"" & linefeed'
-    lines << "repeat with rzExistingWindowId in rzExistingWindowIds"
+    @lines << 'set rzCloseScript to "delay 1" & linefeed & "tell application \\"Ghostty\\"" & linefeed'
+    @lines << "repeat with rzExistingWindowId in rzExistingWindowIds"
     close = CLOSE_WINDOW.lines.map { |line| applescript_string(line.strip) }.join(" & linefeed & ")
     target = '"set rzWindowToClose to first window whose id is " & quote & (rzExistingWindowId as text) & quote'
-    lines << %(set rzCloseScript to rzCloseScript & "try" & linefeed & #{target} & linefeed & #{close} & linefeed)
-    lines << "end repeat"
+    @lines << %(set rzCloseScript to rzCloseScript & "try" & linefeed & #{target} & linefeed & #{close} & linefeed)
+    @lines << "end repeat"
     ready_action = applescript_string(helper_action)
-    lines << "set rzCloseScript to rzCloseScript & \"end tell\" & linefeed & #{ready_action} & linefeed"
-    lines << 'do shell script "/usr/bin/nohup /usr/bin/osascript -e " ' \
+    @lines << "set rzCloseScript to rzCloseScript & \"end tell\" & linefeed & #{ready_action} & linefeed"
+    @lines << 'do shell script "/usr/bin/nohup /usr/bin/osascript -e " ' \
              '& quoted form of rzCloseScript & " >/dev/null 2>&1 &"'
   end
 end

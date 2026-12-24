@@ -57,42 +57,19 @@ pub fn box_text(title: &str, lines: &[String], width: usize) -> String {
 }
 
 fn push_box_line(output: &mut String, text: &str, width: usize) {
-    let length = text.chars().count();
+    let length = textwrap::core::display_width(text);
     output.push_str("│ ");
     output.push_str(text);
     output.push_str(&" ".repeat(width.saturating_sub(length)));
     output.push_str(" │\n");
 }
 
-fn wrap_line(text: &str, width: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let continuation = continuation_prefix(text, width);
-    let mut remaining = text.trim_end().to_owned();
-    let mut result = Vec::new();
-    let mut first = true;
-    while !remaining.is_empty() {
-        let prefix = if first { "" } else { &continuation };
-        let available = width.saturating_sub(prefix.chars().count()).max(1);
-        if remaining.chars().count() <= available {
-            result.push(format!("{prefix}{remaining}"));
-            break;
-        }
-        let character_indices = remaining.char_indices().collect::<Vec<_>>();
-        let byte_limit = character_indices
-            .get(available)
-            .map_or(remaining.len(), |(index, _)| *index);
-        let candidate = &remaining[..byte_limit];
-        let split = candidate
-            .rfind(' ')
-            .filter(|index| candidate[..*index].chars().count() >= available / 2)
-            .unwrap_or(byte_limit);
-        result.push(format!("{prefix}{}", remaining[..split].trim_end()));
-        remaining = remaining[split..].trim_start().to_owned();
-        first = false;
-    }
-    result
+fn wrap_line(text: &str, width: usize) -> Vec<std::borrow::Cow<'_, str>> {
+    let prefix = continuation_prefix(text, width);
+    let options = textwrap::Options::new(width)
+        .subsequent_indent(&prefix)
+        .word_splitter(textwrap::WordSplitter::NoHyphenation);
+    textwrap::wrap(text.trim_end(), options)
 }
 
 fn continuation_prefix(text: &str, width: usize) -> String {
@@ -136,6 +113,32 @@ mod tests {
             );
             assert!(output.lines().all(|line| line.chars().count() == width));
         }
+    }
+
+    #[test]
+    fn wraps_wide_titles_and_indents_continued_paths() {
+        let path = labeled("CWD", "/long/東京/workspaces/my-project");
+        let lines = wrap_line(&path, 24);
+        assert!(lines.len() > 1);
+        assert!(
+            lines[1..]
+                .iter()
+                .all(|line| line.starts_with(&" ".repeat(13)))
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.trim_start())
+                .collect::<String>(),
+            path
+        );
+        let output = box_text("東京", &[path, String::new()], 28);
+        assert!(
+            output
+                .lines()
+                .all(|line| textwrap::core::display_width(line) == 28)
+        );
+        assert!(output.contains(&format!("│{}│", " ".repeat(26))));
     }
 
     #[test]

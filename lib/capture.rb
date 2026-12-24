@@ -5,7 +5,18 @@ class RZ
   DIMENSIONS = %w[x y width height].freeze
   GEOMETRY_FIELD = /_(?:x|y|width|height)\z/.freeze
 
+  MISSING_TTY = "Ghostty did not report a terminal TTY. Check that Ghostty is at least 1.4.".freeze
+
   private
+
+  def terminal_ttys
+    output = Shell.run("osascript", "-e", 'tell application "Ghostty" to get tty of every terminal')
+    output.split(", ").map do |tty|
+      raise MISSING_TTY unless tty.start_with?("/dev/")
+
+      tty.delete_prefix("/dev/")
+    end
+  end
 
   def ghostty_version
     Shell.run("osascript", "-e", 'tell application "Ghostty" to get version')
@@ -150,11 +161,11 @@ class RZ
     ttys = captured_ttys(rows)
     discovery = []
     all_ttys = window ? terminal_ttys : ttys
-    sessions = running_sessions(all_ttys, captured: ttys, warnings: discovery)
+    sessions = @sessions.discover(all_ttys, captured: ttys, warnings: discovery)
     compress_scrollback(rows, staging, snapshot) if scrollback
 
     warnings = []
-    assignments = assign_sessions(rows, sessions, warnings: warnings)
+    assignments = @sessions.match_panes(rows, sessions, warnings: warnings)
     if ttys.size != rows.size
       warnings << "Some panes do not have a unique terminal TTY. Their agents cannot resume."
     end

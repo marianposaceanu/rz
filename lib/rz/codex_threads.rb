@@ -1,23 +1,51 @@
-class RZ
-  CODEX_HELPERS = %w[exec e app-server mcp-server debug login logout].freeze
-  CODEX_TOLERANCE_SECONDS = 10
-  CODEX_RESUME = /\bresume\s+(#{UUID})/i.freeze
-  CODEX_ROLLOUT = /
+class RZ::CodexThreads
+  HELPERS = %w[exec e app-server mcp-server debug login logout].freeze
+  TOLERANCE_SECONDS = 10
+  RESUME = /\bresume\s+(#{RZ::UUID})/i.freeze
+  ROLLOUT = /
     \s (\/.*rollout-[^ ]+-  # Absolute path after the lsof columns.
-    (#{UUID}) \.jsonl)      # Capture the conversation ID before the extension.
+    (#{RZ::UUID}) \.jsonl)      # Capture the conversation ID before the extension.
     \s* $                   # Only trailing whitespace may follow the filename.
   /x.freeze
-  CODEX_DIRECTORY = /
+  DIRECTORY_OPTION = /
     (?:^|\s) (?:-C|--cd)       # An option at the start or after a space.
     (?:=|\s+)                  # Accept --cd=dir and --cd dir.
     ("[^"]+"|'[^']+'|\S+)      # Quoted directory or one nonempty word.
   /x.freeze
-  CODEX_DATABASE = /\Astate_\d+\.sqlite\z/.freeze
-  CODEX_SPINNER = /\A[⠀-⣿]/.freeze
+  DATABASE_NAME = /\Astate_\d+\.sqlite\z/.freeze
+  TITLE_SPINNER = /\A[⠀-⣿]/.freeze
 
-  private
+  def initialize(home, processes:)
+    @directory = File.join(home, ".codex")
+    @processes = processes
+  end
 
-  def codex_directory_matches?(row, cwd)
+  def assign!(jobs)
+    reserved = []
+    pending = []
+    jobs.each do |job|
+      id = job["command"][RESUME, 1]
+      if id
+        reserved << id.downcase
+        job["session_id"] = id
+      elsif job["cwd"]
+        job["directory"] = working_directory(job)
+        job["start"] = @processes.started_at(job["pid"])
+        pending << job if job["start"]
+      end
+    end
+    return if pending.empty?
+
+    pending = pending.sort_by { |job| [job["start"], job["pid"]] }
+    threads = available_threads(pending.first["start"], reserved)
+    pending.each { |job| match_startup(job, threads) }
+
+    remaining = pending.reject { |job| job["session_id"] }
+    match_shared_directories(remaining, threads)
+    match_cross_directory_resumes(remaining, threads)
+  end
+
+  def directory_matches?(row, cwd)
     return true if row["working_directory"] == cwd
 
     name = File.basename(cwd)
@@ -25,16 +53,16 @@ class RZ
     return true if title == name
     return false unless row["working_directory"].empty?
     return true if title.end_with?("| #{name}")
-    return true if title.match?(CODEX_SPINNER) && title.end_with?(" #{name}")
+    return true if title.match?(TITLE_SPINNER) && title.end_with?(" #{name}")
 
     codex_title = title.downcase.include?("codex") || title.include?("Action Required")
     codex_title && title.include?(name)
   end
 
-  def open_rollout(pid)
+  def open_rollout_id(pid)
     files = []
-    Shell.probe("lsof", "-nP", "-p", pid.to_s).each_line do |line|
-      match = CODEX_ROLLOUT.match(line)
+    RZ::Shell.probe("lsof", "-nP", "-p", pid.to_s).each_line do |line|
+      match = ROLLOUT.match(line)
       next unless match
 
       path, id = match.captures
@@ -43,8 +71,10 @@ class RZ
     files.max_by(&:first)&.last
   end
 
+  private
+
   def writer_locks
-    path = File.join(@home, ".codex/thread-writer-locks")
+    path = File.join(@directory, "thread-writer-locks")
     return {} unless File.directory?(path)
 
     directory = File.realpath(path)
@@ -57,24 +87,23 @@ class RZ
       next unless file.end_with?(".lock")
 
       id = File.basename(file, ".lock")
-      locks[id] = File.mtime(file).to_i if id[UUID] == id && File.file?(file)
+      locks[id] = File.mtime(file).to_i if id[RZ::UUID] == id && File.file?(file)
     end
     locks
   rescue SystemCallError
     {}
   end
 
-  def codex_database
-    directory = File.join(@home, ".codex")
-    return unless File.directory?(directory)
+  def database_path
+    return unless File.directory?(@directory)
 
-    files = Dir.children(directory).grep(CODEX_DATABASE)
+    files = Dir.children(@directory).grep(DATABASE_NAME)
     latest = files.max_by { |name| name[/\d+/].to_i }
-    File.join(directory, latest) if latest
+    File.join(@directory, latest) if latest
   end
 
-  def codex_threads(since, reserved)
-    database = codex_database
+  def available_threads(since, reserved)
+    database = database_path
     return [] unless database
 
     locks = writer_locks
@@ -85,9 +114,9 @@ class RZ
     query = <<~SQL
       SELECT id, cwd, created_at, updated_at, originator, source
       FROM threads
-      WHERE archived = 0 AND (updated_at >= #{since - CODEX_TOLERANCE_SECONDS}#{live})
+      WHERE archived = 0 AND (updated_at >= #{since - TOLERANCE_SECONDS}#{live})
     SQL
-    data = Shell.probe("/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1500", database, query)
+    data = RZ::Shell.probe("/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1500", database, query)
     return [] if data.empty?
 
     threads = JSON.parse(data).select do |thread|
@@ -105,45 +134,20 @@ class RZ
   end
 
   def eligible_since?(thread, start)
-    thread["updated_at"].to_i >= start || thread["lock"].to_i >= start - CODEX_TOLERANCE_SECONDS
+    thread["updated_at"].to_i >= start || thread["lock"].to_i >= start - TOLERANCE_SECONDS
   end
 
-  def claim(job, thread, threads)
+  def claim!(job, thread, threads)
     job["session_id"] = thread["id"]
     threads.delete(thread)
   end
 
-  def codex_directory(job)
-    directory = job["command"][CODEX_DIRECTORY, 1]
+  def working_directory(job)
+    directory = job["command"][DIRECTORY_OPTION, 1]
     return job["cwd"] unless directory
 
     directory = directory[1...-1] if directory.start_with?('"', "'")
     File.expand_path(directory, job["cwd"])
-  end
-
-  def match_codex(jobs)
-    reserved = []
-    pending = []
-    jobs.each do |job|
-      id = job["command"][CODEX_RESUME, 1]
-      if id
-        reserved << id.downcase
-        job["session_id"] = id
-      elsif job["cwd"]
-        job["directory"] = codex_directory(job)
-        job["start"] = started_at(job["pid"])
-        pending << job if job["start"]
-      end
-    end
-    return if pending.empty?
-
-    pending = pending.sort_by { |job| [job["start"], job["pid"]] }
-    threads = codex_threads(pending.first["start"], reserved)
-    pending.each { |job| match_startup(job, threads) }
-
-    remaining = pending.reject { |job| job["session_id"] }
-    match_shared_directories(remaining, threads)
-    match_cross_directory_resumes(remaining, threads)
   end
 
   def match_startup(job, threads)
@@ -154,9 +158,9 @@ class RZ
     fresh = local.select do |thread|
       next false if live && !thread["lock"]
 
-      (thread["created_at"].to_i - start).abs <= CODEX_TOLERANCE_SECONDS
+      (thread["created_at"].to_i - start).abs <= TOLERANCE_SECONDS
     end
-    claim(job, fresh.first, threads) if fresh.size == 1
+    claim!(job, fresh.first, threads) if fresh.size == 1
   end
 
   def match_shared_directories(jobs, threads)
@@ -164,7 +168,7 @@ class RZ
       earliest = group.first["start"]
       local = threads.select { |thread| thread["cwd"] == directory && eligible_since?(thread, earliest) }
       recent = local.first(group.size).sort_by { |thread| thread["created_at"].to_i }
-      recent.each_with_index { |thread, index| claim(group[index], thread, threads) }
+      recent.each_with_index { |thread, index| claim!(group[index], thread, threads) }
     end
   end
 
@@ -176,7 +180,7 @@ class RZ
       next unless thread
 
       job["cwd"] = thread["cwd"]
-      claim(job, thread, threads)
+      claim!(job, thread, threads)
     end
   end
 end

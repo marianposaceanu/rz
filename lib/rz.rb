@@ -9,7 +9,11 @@ class RZ
   VERSION = "1.0.0".freeze
   CAPTURE = File.read(File.expand_path("../libexec/snapshot-capture.applescript", __dir__)).freeze
   GEOMETRY = File.read(File.expand_path("../libexec/split-geometry.applescript", __dir__)).freeze
-  PI_EXTENSION = File.read(File.expand_path("../libexec/pi-session-tracker.ts", __dir__)).freeze
+  UUID = /
+    [0-9a-f]{8}            # Find a UUID inside a command or filename.
+    (?:-[0-9a-f]{4}){3}    # Three four-digit groups.
+    -[0-9a-f]{12}          # Final group.
+  /ix.freeze
   POSITIVE_INDEX = /\A[1-9]\d*\z/.freeze
   SESSION_FIELDS = {
     "codex" => "codex_session_id",
@@ -28,9 +32,9 @@ class RZ
     @print_applescript = ENV.fetch("RZ_PRINT_APPLESCRIPT", "") == "1"
     @script_dir = ENV.fetch("RZ_SCRIPT_DIR", nil)
 
-    pi_dir = ENV.fetch("PI_CODING_AGENT_DIR", "")
-    @pi_dir = pi_dir.empty? ? File.join(@home, ".pi/agent") : File.expand_path(pi_dir)
-    @pi_extension = File.join(@pi_dir, "extensions/rz-session-tracker.ts")
+    processes = ProcessTable.new
+    @pi_tracker = PiTracker.new(@home, processes: processes)
+    @sessions = AgentSessions.new(@home, processes: processes, pi_tracker: @pi_tracker)
   end
 
   def run(argv)
@@ -83,14 +87,9 @@ class RZ
   end
 
   def install_pi
-    FileUtils.mkdir_p(File.dirname(@pi_extension))
-    if File.exist?(@pi_extension) && !File.read(@pi_extension).start_with?("// Managed by rz.")
-      raise "refusing to overwrite an unmanaged Pi extension: #{@pi_extension}"
-    end
-
-    AtomicFile.write(@pi_extension, PI_EXTENSION)
+    path = @pi_tracker.install
     lines = [
-      label("INSTALLED", @pi_extension),
+      label("INSTALLED", path),
       label("NEXT", "Run /reload in existing Pi terminals, or start Pi again.")
     ]
     box("PI SESSION SUPPORT", lines)
@@ -101,7 +100,7 @@ class RZ
     validate_snapshot(snapshot)
     return preview(snapshot, keep_existing: keep_existing) if dry_run
 
-    running = keep_existing ? running_sessions(terminal_ttys) : []
+    running = keep_existing ? @sessions.discover(terminal_ttys) : []
     plan = RestorePlan.new(
       snapshot["path"],
       executable: @executable,
@@ -136,8 +135,10 @@ require_relative "rz/options"
 require_relative "output"
 require_relative "store"
 require_relative "summary"
-require_relative "agents"
-require_relative "codex"
+require_relative "rz/process_table"
+require_relative "rz/pi_tracker"
+require_relative "rz/codex_threads"
+require_relative "rz/agent_sessions"
 require_relative "capture"
 require_relative "watch"
 require_relative "layout"

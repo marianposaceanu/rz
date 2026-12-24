@@ -5,9 +5,7 @@ require "open3"
 require "tmpdir"
 require "timeout"
 
-# Exercise the compiled program, including the native adapter. Never invoke
-# Ghostty or inspect the developer's conversations, windows or watcher files.
-class RzTest < Minitest::Test
+class RZTest < Minitest::Test
   RZ = File.expand_path("../target/rz", __dir__)
   HEADER = %w[window_index window_id window_name window_x window_y window_width window_height
               tab_index tab_id tab_name tab_selected terminal_index terminal_id terminal_name
@@ -37,7 +35,7 @@ class RzTest < Minitest::Test
     executable("ps", <<~'SH')
       case "$*" in
         -axwwo*) /bin/cat "$HOME/jobs" ;;
-        *etime=*) echo '00:01' ;;
+        *etime=*) echo "${TEST_PROCESS_AGE:-00:01}" ;;
         *lstart=*) /bin/cat "$HOME/owner" ;;
         *command=*) exec /bin/ps "$@" ;;
         *) exit 99 ;;
@@ -57,7 +55,7 @@ class RzTest < Minitest::Test
     assert_equal cli("--help"), cli
     assert_includes cli, "rz --session work --dry-run"
     refute_includes cli, "--ui"
-    assert_equal "rz 1.0.0\n", cli("-V")
+    assert_equal "rz 1.0.1\n", cli("-V")
     refute File.exist?(File.join(@root, "snapshots"))
   end
 
@@ -69,6 +67,12 @@ class RzTest < Minitest::Test
      "--watch-worker too few", "-l 0", "-l 01", "-l abc", "--clean 0", "--clean NaN"].each do |args|
       assert_includes cli(*args.split, success: false), "ERROR"
     end
+  end
+
+  def test_options_distinguish_attached_values_from_missing_values
+    save("--no-scrollback")
+    assert_equal cli("-l", "1"), cli("-l=1")
+    assert_includes cli("--session", "--keep-existing", success: false), "missing value for --session"
   end
 
   def test_duration_spellings
@@ -125,6 +129,19 @@ class RzTest < Minitest::Test
     assert_equal "outside", File.read(external)
   end
 
+  def test_snapshot_is_private_and_disk_usage_ignores_symlinks
+    snapshot = save("--no-scrollback")
+    directory = File.join(@root, "snapshots", snapshot["id"])
+    assert_equal 0700, File.stat(directory).mode & 0777
+    assert_equal 0600, File.stat(File.join(directory, "state.json")).mode & 0777
+    history = File.join(directory, "scrollback")
+    link = File.join(history, "link")
+    File.symlink(write("outside", "a" * 100_000), link)
+    listing = cli("--list")
+    File.binwrite(File.join(@root, "outside"), "b" * 200_000)
+    assert_equal listing, cli("--list")
+  end
+
   def test_failed_capture_never_publishes_partial_data
     ["wrong header", HEADER.join("\t"), [HEADER, row(1).take(15)].map { |r| r.join("\t") }.join("\n")].each do |tsv|
       write("rows", tsv)
@@ -133,10 +150,21 @@ class RzTest < Minitest::Test
     end
   end
 
+  def test_unrestorable_snapshots_fail_before_generating_a_script
+    record = { version: 1, id: "incomplete", saved_at: "2026-01-01T00:00:00Z" }
+    path = "snapshots/incomplete/state.json"
+    write(path, record.merge(version: 2))
+    assert_includes cli("-r", success: false), "unsupported snapshot version 2"
+    write(path, record.merge(windows: []))
+    assert_includes cli("-n", success: false), "snapshot has no windows"
+    write(path, record.merge(windows: [{ tabs: [] }]))
+    assert_includes cli("-l1", success: false), "snapshot has an empty window"
+  end
+
   def test_nested_splits_focus_and_quoting
     capture(row(3, frame: [401, 301, 400, 299]), row(1, cwd: "/tmp/a'b"), row(2, frame: [401, 0, 400, 300]))
     snapshot = save("--current-window", "--no-scrollback")
-    assert_equal "1.0.0", snapshot["rz_version"]
+    assert_equal "1.0.1", snapshot["rz_version"]
     assert_equal 1, snapshot["version"]
     assert_equal "--no-scrollback --window-id w1", File.read(File.join(@root, "arguments")).strip
     assert_equal '"東京"', first_tab(snapshot)["name"]
@@ -151,6 +179,21 @@ class RzTest < Minitest::Test
     assert_includes script, %q{to "/tmp/a'b"}
     refute_includes cli("-k"), "close_window"
     assert_includes cli("-l", "1"), "left/right + top/bottom"
+  end
+
+  def test_restore_reports_the_result_from_ghostty
+    snapshot = save("--no-scrollback")
+    executable("osascript", <<~'SH')
+      case "$2" in
+        *"new surface configuration"*) echo "Window size limited" ;;
+        *) exit 99 ;;
+      esac
+    SH
+    @env["RZ_PRINT_APPLESCRIPT"] = "0"
+    output = cli("--restore")
+    assert_includes output, "WORKSPACE RESTORED"
+    assert_includes output, snapshot["id"]
+    assert_includes output, "Window size limited"
   end
 
   def test_missing_geometry_warns_and_invalid_layout_stops_restore
@@ -238,6 +281,23 @@ class RzTest < Minitest::Test
     assert_includes snapshot["warnings"].join, "already assigned"
   end
 
+  def test_missing_session_warnings_are_specific_to_the_agent_and_terminal
+    write("jobs", <<~PS)
+      10 ttys1 S+ pi
+      11 ttys2 S+ codex
+      12 ttys2 S+ codex
+      13 ttys3 S+ codex
+      14 ttys3 S+ codex resume #{IDS[0]}
+    PS
+    capture(row(1), row(2), row(3))
+    snapshot = save
+    assert_equal [nil, nil, IDS[0]], codex_ids(snapshot)
+    warnings = snapshot["warnings"].grep(/\A(?:Pi|Codex) on /)
+    assert_equal 2, warnings.size
+    assert_includes warnings.first, "Pi on ttys1"
+    assert_includes warnings.last, "Codex on ttys2"
+  end
+
   def test_stale_daemon_lock_cannot_claim_a_new_codex_process
     write("jobs", "10 ttys1 S+ codex")
     lock = write(".codex/thread-writer-locks/#{IDS[0]}.lock", "")
@@ -265,7 +325,9 @@ class RzTest < Minitest::Test
     PS
     capture(row(1), row(2, tty: 3, title: "project dir"), row(3, tty: 4, title: "elsewhere"))
     write(".codex/state_9.sqlite", "ignore this older database")
+    @env["TEST_PROCESS_AGE"] = "01:00"
     now = Time.now.to_i
+    process_started_at = now - 60
     lock = write(".codex/thread-writer-locks/#{IDS[1]}.lock", "")
     executable("lsof", <<~SH)
       case "$*" in
@@ -276,7 +338,7 @@ class RzTest < Minitest::Test
     codex_threads <<~SQL
       ('#{IDS[0]}','/tmp',#{now},#{now},'codex-tui','cli',0),
       ('#{IDS[1]}','/tmp',1,1,'codex-tui','cli',0),
-      ('#{IDS[2]}','/tmp/project dir',#{now},#{now},'codex-tui','cli',0),
+      ('#{IDS[2]}','/tmp/project dir',#{process_started_at},#{now},'codex-tui','cli',0),
       ('#{IDS[3]}','/elsewhere',2,#{now},'codex-tui','cli',0),
       ('#{IDS[4]}','/tmp',#{now},#{now},'codex-tui','exec',0),
       ('#{IDS[5]}','/tmp',#{now},#{now},'codex-tui','{}',0);

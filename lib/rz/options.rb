@@ -1,4 +1,4 @@
-class Rz
+class RZ::Options
   HELP = <<~TEXT.freeze
     Save and restore native Ghostty workspaces on macOS
 
@@ -51,14 +51,7 @@ class Rz
     "restore" => %w[session dry-run keep-existing],
     "clean" => %w[dry-run]
   }.freeze
-  SNAPSHOT_NAME = /\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/.freeze
-  POSITIVE_INDEX = /\A[1-9]\d*\z/.freeze
-  DURATION_PART = /
-    \A                      # Consume the next part from the start of the remaining input.
-    (\d+(?:\.\d+)?|\.\d+)   # Whole or fractional amount, including .5.
-    \.? \s*                 # Optional separator in forms such as 2.days.
-    ([a-zµ]*) \s*           # An omitted unit means seconds. More parts may follow.
-  /x.freeze
+  DURATION_PART = /\A (\d+(?:\.\d+)?|\.\d+) \.? \s* ([a-zµ]*) \s*/x.freeze
   UNITS = {
     "ns" => 1e-9, "nsec" => 1e-9, "nanos" => 1e-9,
     "us" => 1e-6, "usec" => 1e-6, "µs" => 1e-6,
@@ -71,70 +64,54 @@ class Rz
     "y" => 31557600, "yr" => 31557600, "year" => 31557600
   }.freeze
 
-  def run(argv)
-    return watch_worker(argv.drop(1)) if argv.first == "--watch-worker"
+  attr_reader :action
 
-    options = parse_options(argv)
-    return puts(HELP) if options.empty? || options.key?("help")
-    return puts("rz #{VERSION}") if options.key?("version")
+  def initialize(argv)
+    @values = parse(argv)
+    @action = selected_action
+    validate! unless %w[help version].include?(@action)
+  end
 
-    action = (options.keys & ACTIONS).first || "restore"
-    validate_options(action, options)
-    dispatch(action, options)
-  rescue StandardError => error
-    box("ERROR", [error.message], error: true)
-    exit 1
+  def [](key) = @values[key]
+  def flag?(key) = @values.key?(key)
+
+  def snapshot_number
+    value = @values["list"]
+    return 0 if value.empty?
+    raise "use a number shown by rz --list" unless value.match?(RZ::POSITIVE_INDEX)
+
+    value.to_i
+  end
+
+  def cleanup_age
+    age = @values["clean"]
+    duration(age.empty? ? "7d" : age, minimum: 1)
+  end
+
+  def watch_interval
+    raise "--watch requires --every" unless @values.key?("every")
+
+    duration(@values["every"], minimum: RZ::Watcher::MIN_INTERVAL)
   end
 
   private
 
-  def validate_options(action, options)
-    allowed = ACTION_OPTIONS.fetch(action, [])
-    invalid = options.keys - allowed - [action]
-    raise "cannot use --#{invalid.first} with --#{action}" unless invalid.empty?
+  def selected_action
+    return "help" if @values.empty? || flag?("help")
+    return "version" if flag?("version")
 
-    other_window = options.key?("window-id") || options.key?("all-windows")
-    raise "choose only one window selector" if options.key?("current-window") && other_window
+    (@values.keys & ACTIONS).first || "restore"
   end
 
-  def dispatch(action, options)
-    value = options[action]
-    dry_run = options.key?("dry-run")
+  def validate!
+    allowed = ACTION_OPTIONS.fetch(@action, [])
+    invalid = @values.keys - allowed - [@action]
+    raise "cannot use --#{invalid.first} with --#{@action}" unless invalid.empty?
 
-    case action
-    when "list"
-      if !value.empty? && !value.match?(POSITIVE_INDEX)
-        raise "use a number shown by rz --list"
-      end
+    other_window = flag?("window-id") || flag?("all-windows")
+    raise "choose only one window selector" if flag?("current-window") && other_window
 
-      list(value.to_i)
-    when "clean"
-      age = duration(value.empty? ? "7d" : value, minimum: 1)
-      clean(age, dry_run: dry_run)
-    when "install-pi-extension"
-      install_pi
-    when "replay-scrollback"
-      failed = Platform.rz_replay(value, value.end_with?(".lz4") ? 1 : 0)
-      raise "could not replay saved scrollback" unless failed.zero?
-    when "save"
-      validate_name(value)
-      save(
-        value,
-        current_window: options.key?("current-window"),
-        window_id: options["window-id"],
-        scrollback: !options.key?("no-scrollback")
-      )
-    when "watch"
-      validate_name(value)
-      raise "--watch requires --every" unless options.key?("every")
-
-      interval = duration(options["every"], minimum: MIN_WATCH_SECONDS)
-      start_watch(value, interval, all_windows: options.key?("all-windows"))
-    when "watch-status", "watch-stop"
-      watch_status(stop: action == "watch-stop")
-    when "restore"
-      restore(options["session"], dry_run: dry_run, keep_existing: options.key?("keep-existing"))
-    end
+    RZ::Snapshot.validate_name!(@values[@action]) if %w[save watch].include?(@action)
   end
 
   def duration(value, minimum:)
@@ -152,23 +129,24 @@ class Rz
       seconds += match[1].to_f * factor
       rest = match.post_match
     end
-    raise "duration must be at least #{minimum} seconds" if seconds.round < minimum
+    seconds = seconds.round
+    raise "duration must be at least #{minimum} seconds" if seconds < minimum
     raise "duration too large" if seconds >= 2**63
 
-    seconds.round
+    seconds
   end
 
-  def parse_options(argv)
+  def parse(argv)
     options = {}
     args = argv.dup
-    until args.empty?
-      argument = args.shift
+    while (argument = args.shift)
       name, value = option_parts(argument, args)
       raise "duplicate option --#{name}" if options.key?(name)
 
-      if REQUIRED.include?(name) || OPTIONAL.include?(name)
-        value = args.shift if !value && !args.empty? && !args.first.start_with?("-")
-        raise "missing value for --#{name}" if !value && REQUIRED.include?(name)
+      required = REQUIRED.include?(name)
+      if required || OPTIONAL.include?(name)
+        value ||= args.shift unless args.first&.start_with?("-")
+        raise "missing value for --#{name}" if required && !value
         raise "empty value for --#{name}" if value == ""
       elsif !FLAGS.include?(name) || value
         raise "unexpected argument #{argument.inspect}"
@@ -179,24 +157,16 @@ class Rz
   end
 
   def option_parts(argument, remaining)
-    return argument[2..].split("=", 2) if argument.start_with?("--")
+    suffix = argument[2..]
+    return suffix.split("=", 2) if argument.start_with?("--")
 
     name = SHORT[argument[1]] if argument.start_with?("-")
     raise "unexpected argument #{argument.inspect}" unless name
     return [name, nil] if argument.size == 2
 
-    suffix = argument[2..]
-    if REQUIRED.include?(name) || OPTIONAL.include?(name)
-      return [name, suffix.delete_prefix("=")]
-    end
+    return [name, suffix.delete_prefix("=")] if REQUIRED.include?(name) || OPTIONAL.include?(name)
 
     remaining.unshift("-#{suffix}")
     [name, nil]
-  end
-
-  def validate_name(name)
-    return if name.match?(SNAPSHOT_NAME)
-
-    raise "invalid snapshot name #{name.inspect}; use letters, numbers, dot, underscore, or dash"
   end
 end

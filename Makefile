@@ -7,7 +7,7 @@ PREFIX ?= /usr/local
 .PHONY: all test install
 all: target/rz
 
-target/rz: bin/rz.rb $(wildcard lib/*.rb) $(ASSETS) target/platform.o Makefile
+target/rz: bin/rz.rb $(wildcard lib/*.rb lib/rz/*.rb) $(ASSETS) target/platform.o Makefile
 	"$(SPINEL)" --strict-require $(OPT) $(foreach file,$(ASSETS),--embed-file="$(abspath $(file))") \
 		--link target/platform.o --link "$(LZ4_PREFIX)/lib/liblz4.a" $< -o $@
 

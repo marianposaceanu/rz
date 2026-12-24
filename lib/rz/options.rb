@@ -51,7 +51,6 @@ class RZ::Options
     "restore" => %w[session dry-run keep-existing],
     "clean" => %w[dry-run]
   }.freeze
-  SNAPSHOT_NAME = /\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/.freeze
   DURATION_PART = /
     \A                      # Consume the next part from the start of the remaining input.
     (\d+(?:\.\d+)?|\.\d+)   # Whole or fractional amount, including .5.
@@ -69,12 +68,6 @@ class RZ::Options
     "w" => 604800, "wk" => 604800, "week" => 604800, "month" => 2630016,
     "y" => 31557600, "yr" => 31557600, "year" => 31557600
   }.freeze
-
-  def self.validate_name!(name)
-    return if name.match?(SNAPSHOT_NAME)
-
-    raise "invalid snapshot name #{name.inspect}; use letters, numbers, dot, underscore, or dash"
-  end
 
   attr_reader :action
 
@@ -108,7 +101,7 @@ class RZ::Options
   def watch_interval
     raise "--watch requires --every" unless @values.key?("every")
 
-    duration(@values["every"], minimum: RZ::MIN_WATCH_SECONDS)
+    duration(@values["every"], minimum: RZ::Watcher::MIN_INTERVAL)
   end
 
   private
@@ -128,7 +121,7 @@ class RZ::Options
     other_window = flag?("window-id") || flag?("all-windows")
     raise "choose only one window selector" if flag?("current-window") && other_window
 
-    RZ::Options.validate_name!(@values[@action]) if %w[save watch].include?(@action)
+    RZ::Snapshot.validate_name!(@values[@action]) if %w[save watch].include?(@action)
   end
 
   def duration(value, minimum:)

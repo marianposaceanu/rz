@@ -29,10 +29,10 @@ class RZ
     root = File.expand_path(state_dir)
     @store = SnapshotStore.new(File.join(root, "snapshots"))
     @printer = SnapshotPrinter.new(@store)
-    @watchers = File.join(root, "watchers")
     @executable = File.realpath(RZ::Native.rz_executable)
     @print_applescript = ENV.fetch("RZ_PRINT_APPLESCRIPT", "") == "1"
     @ghostty = Ghostty.new
+    @watcher = Watcher.new(File.join(root, "watchers"), executable: @executable, ghostty: @ghostty, store: @store)
 
     processes = ProcessTable.new
     @pi_tracker = PiTracker.new(@home, processes: processes)
@@ -41,7 +41,7 @@ class RZ
 
   def run(argv)
     if argv.first == "--watch-worker"
-      watch_worker(argv.drop(1))
+      @watcher.run_worker(argv.drop(1))
     else
       dispatch(Options.new(argv))
     end
@@ -70,9 +70,9 @@ class RZ
     when "save"
       save(options)
     when "watch"
-      start_watch(options["watch"], options.watch_interval, all_windows: options.flag?("all-windows"))
+      @watcher.start(options["watch"], options.watch_interval, all_windows: options.flag?("all-windows"))
     when "watch-status", "watch-stop"
-      watch_status(stop: options.action == "watch-stop")
+      @watcher.status(stop: options.action == "watch-stop")
     when "restore"
       restore(options["session"], dry_run: options.flag?("dry-run"), keep_existing: options.flag?("keep-existing"))
     end
@@ -144,6 +144,6 @@ require_relative "rz/pi_tracker"
 require_relative "rz/codex_threads"
 require_relative "rz/agent_sessions"
 require_relative "rz/workspace_capture"
-require_relative "watch"
+require_relative "rz/watcher"
 require_relative "rz/split_layout"
 require_relative "rz/restore_plan"

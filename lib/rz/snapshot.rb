@@ -1,6 +1,14 @@
 class RZ::Snapshot
   VERSION = 1
 
+  SNAPSHOT_NAME = /\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/.freeze
+
+  def self.validate_name!(name)
+    return if name.match?(SNAPSHOT_NAME)
+
+    raise "invalid snapshot name #{name.inspect}; use letters, numbers, dot, underscore, or dash"
+  end
+
   attr_reader :path, :metadata
 
   def initialize(path, metadata)

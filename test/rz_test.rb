@@ -11,12 +11,17 @@ class RzTest < Minitest::Test
   RZ = File.expand_path("../target/rz", __dir__)
   HEADER = %w[window_index window_id window_name window_x window_y window_width window_height
               tab_index tab_id tab_name tab_selected terminal_index terminal_id terminal_name
-              terminal_focused working_directory scrollback_path tty pane_x pane_y pane_width pane_height]
-  IDS = (1..6).map { |i| "00000000-0000-7000-8000-00000000000#{i}" }
+              terminal_focused working_directory scrollback_path tty pane_x pane_y pane_width pane_height].freeze
+  IDS = (1..6).map { |i| "00000000-0000-7000-8000-00000000000#{i}" }.freeze
 
   def setup
     @root = Dir.mktmpdir("rz-test")
-    @env = { "HOME" => @root, "PATH" => @root, "RZ_STATE_DIR" => @root, "RZ_PRINT_APPLESCRIPT" => "1" }
+    @env = {
+      "HOME" => @root,
+      "PATH" => @root,
+      "RZ_STATE_DIR" => @root,
+      "RZ_PRINT_APPLESCRIPT" => "1"
+    }
     executable("osascript", <<~'SH')
       case "$2" in
         *"get version"*) echo "1.4.0" ;;
@@ -48,50 +53,6 @@ class RzTest < Minitest::Test
     FileUtils.remove_entry(@root)
   end
 
-  def write(name, data)
-    path = File.join(@root, name)
-    FileUtils.mkdir_p(File.dirname(path))
-    File.binwrite(path, data.is_a?(Hash) ? JSON.generate(data) : data)
-    path
-  end
-
-  def executable(name, body)
-    File.chmod(0700, write(name, "#!/bin/sh\nset -eu\n#{body}\n"))
-  end
-
-  def row(index, tty: index, cwd: "/tmp", title: "work", history: "", frame: [0, 0, 400, 600])
-    [1, "w1", "Work", -12, 0, 801, 600, 1, "t1", '"東京"', true, index, "p#{index}", title,
-     index == 1, cwd, history, "/dev/ttys#{tty}", *frame]
-  end
-
-  def capture(*rows)
-    write("rows", [HEADER, *rows].map { |r| r.join("\t") }.join("\n"))
-  end
-
-  def cli(*args, success: true)
-    out, err, status = Open3.capture3(@env, RZ, *args, chdir: @root, unsetenv_others: true)
-    assert_equal success, status.success?, "#{args.inspect} (#{status}): #{err} #{out[0, 150]}"
-    success ? out : err
-  end
-
-  def save(*args)
-    cli("--save", "work", *args)
-    file = Dir[File.join(@root, "snapshots/work_*/state.json")].fetch(0)
-    @state = JSON.parse(File.read(file))
-    @tab = @state["windows"].first["tabs"].first
-    @tab["terminals"]
-  end
-
-  def codex_threads(rows)
-    FileUtils.mkdir_p(File.join(@root, ".codex"))
-    sql = <<~SQL
-      CREATE TABLE threads (id TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER,
-                            originator TEXT, source TEXT, archived INTEGER);
-      INSERT INTO threads VALUES #{rows}
-    SQL
-    assert system("/usr/bin/sqlite3", File.join(@root, ".codex/state_10.sqlite"), sql)
-  end
-
   def test_help_and_version_do_not_create_state
     assert_equal cli("--help"), cli
     assert_includes cli, "rz --session work --dry-run"
@@ -119,9 +80,22 @@ class RzTest < Minitest::Test
   end
 
   def test_selectors_sort_by_instant_and_ignore_links_and_staging
-    %w[old newer .staging].zip(%w[2026-11-22T14:00:00+03:00 2026-11-22T12:00:00Z 2026-11-23T12:00:00Z]) do |id, time|
-      write("snapshots/#{id}/state.json", version: 1, id: id, saved_at: time, timestamp: "ts-#{id}", name: "work",
-            windows: [{ index: 1, tabs: [{ index: 1, terminals: [{ index: 1 }] }] }])
+    times = {
+      "old" => "2026-11-22T14:00:00+03:00",
+      "newer" => "2026-11-22T12:00:00Z",
+      ".staging" => "2026-11-23T12:00:00Z"
+    }
+    tab = { index: 1, terminals: [{ index: 1 }] }
+    times.each do |id, time|
+      write(
+        "snapshots/#{id}/state.json",
+        version: 1,
+        id: id,
+        saved_at: time,
+        timestamp: "ts-#{id}",
+        name: "work",
+        windows: [{ index: 1, tabs: [tab] }]
+      )
     end
     File.symlink("newer", File.join(@root, "snapshots/linked"))
     assert_includes cli("-l"), "2 snapshots"
@@ -161,10 +135,10 @@ class RzTest < Minitest::Test
 
   def test_nested_splits_focus_and_quoting
     capture(row(3, frame: [401, 301, 400, 299]), row(1, cwd: "/tmp/a'b"), row(2, frame: [401, 0, 400, 300]))
-    save("--current-window", "--no-scrollback")
+    snapshot = save("--current-window", "--no-scrollback")
     assert_equal "--no-scrollback --window-id w1", File.read(File.join(@root, "arguments")).strip
-    assert_equal '"東京"', @tab["name"]
-    assert_empty @state["warnings"]
+    assert_equal '"東京"', first_tab(snapshot)["name"]
+    assert_empty snapshot["warnings"]
     script = cli("-r")
     assert_operator script.index("direction right"), :<, script.index("direction down")
     assert_operator script.index("rzResizeSplit(rzTerminal1_1_1"), :<, script.index("direction down")
@@ -179,14 +153,14 @@ class RzTest < Minitest::Test
 
   def test_missing_geometry_warns_and_invalid_layout_stops_restore
     capture(row(1, frame: []), row(2, frame: []))
-    save
-    assert_match(/unavailable/, @state["warnings"].join)
+    snapshot = save
+    assert_match(/unavailable/, snapshot["warnings"].join)
     assert_includes cli("-r"), "direction right"
-    @tab["layout"] = { "type" => "leaf", "terminal" => 1 }
-    write("snapshots/#{@state["id"]}/state.json", @state)
+    first_tab(snapshot)["layout"] = { "type" => "leaf", "terminal" => 1 }
+    write("snapshots/#{snapshot["id"]}/state.json", snapshot)
     assert_includes cli("-r", success: false), "invalid split layout"
-    @tab["terminals"] = []
-    write("snapshots/#{@state["id"]}/state.json", @state)
+    first_tab(snapshot)["terminals"] = []
+    write("snapshots/#{snapshot["id"]}/state.json", snapshot)
     assert_includes cli("-r", success: false), "empty tab"
   end
 
@@ -194,10 +168,11 @@ class RzTest < Minitest::Test
     bytes = ("\e[32mπ test\0\e[0m\n" * 20_000).b
     file = write("terminal's history.txt", bytes)
     capture(row(1, history: file))
-    pane = save.first
-    path = File.join(@root, "snapshots", @state["id"], pane["scrollback_file"])
-    assert_equal bytes.size, @state["scrollback_bytes"]
-    assert_operator @state["scrollback_stored_bytes"], :<, bytes.size / 10
+    snapshot = save
+    pane = first_tab(snapshot)["terminals"].first
+    path = File.join(@root, "snapshots", snapshot["id"], pane["scrollback_file"])
+    assert_equal bytes.size, snapshot["scrollback_bytes"]
+    assert_operator snapshot["scrollback_stored_bytes"], :<, bytes.size / 10
     assert_equal bytes, cli("--replay-scrollback", path).b
     assert_equal bytes, cli("--replay-scrollback", file).b
     assert_includes cli("-r"), "--replay-scrollback"
@@ -210,7 +185,7 @@ class RzTest < Minitest::Test
     assert_equal "rz scrollback\n", cli("--replay-scrollback", write("history.lz4", data))
   end
 
-def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
+  def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
     write("jobs", <<~PS)
       1 ttys1 Ss+ login
       2 ttys1 T codex resume #{IDS[0]}
@@ -220,13 +195,15 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
       6 ttys9 S+ codex resume #{IDS[2]}
     PS
     capture(row(1, tty: 2), row(2, tty: 1, frame: [401, 0, 400, 600]))
-    panes = save
+    snapshot = save
+    panes = first_tab(snapshot)["terminals"]
     assert_nil panes.first["codex_session_id"]
     assert_equal IDS[1], panes.last["codex_session_id"]
-    assert_equal [3], @state["detected_codex_sessions"].map { |s| s["pid"] }
-    assert_empty @state["warnings"]
+    detected = snapshot["detected_codex_sessions"].map { |session| session["pid"] }
+    assert_equal [3], detected
+    assert_empty snapshot["warnings"]
     panes.first["codex_session_id"] = IDS[0]
-    write("snapshots/#{@state["id"]}/state.json", @state)
+    write("snapshots/#{snapshot["id"]}/state.json", snapshot)
     assert_equal 2, cli("-k").scan("Codex session already running").size
     script = cli("-r")
     assert_equal 2, script.scan("codex resume").size
@@ -236,8 +213,9 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
   def test_ambiguous_ttys_and_unrelated_paths_are_never_assigned
     write("jobs", "1 ttys1 S+ codex resume #{IDS[0]}\n2 ttys2 S+ codex resume #{IDS[1]}")
     capture(row(1, tty: 1), row(2, tty: 1), row(3, tty: 2, cwd: "/different"))
-    assert save.none? { |pane| pane["codex_session_id"] }
-    warnings = @state["warnings"].join
+    snapshot = save
+    assert_empty codex_ids(snapshot).compact
+    warnings = snapshot["warnings"].join
     assert_includes warnings, "multiple panes"
     assert_includes warnings, "does not match"
   end
@@ -250,11 +228,12 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
       4 ttys3 S+ codex resume #{IDS[2]}
     PS
     capture(row(1), row(2), row(3))
-    panes = save
-    assert_equal [nil, IDS[2], nil], panes.map { |p| p["codex_session_id"] }
+    snapshot = save
+    panes = first_tab(snapshot)["terminals"]
+    assert_equal [nil, IDS[2], nil], codex_ids(snapshot)
     assert_nil panes.first["amp_thread_id"]
-    assert_includes @state["warnings"].join, "multiple agents"
-    assert_includes @state["warnings"].join, "already assigned"
+    assert_includes snapshot["warnings"].join, "multiple agents"
+    assert_includes snapshot["warnings"].join, "already assigned"
   end
 
   def test_stale_daemon_lock_cannot_claim_a_new_codex_process
@@ -270,8 +249,9 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
     codex_threads <<~SQL
       ('#{IDS[0]}','/tmp',1,1,'codex-tui','cli',0);
     SQL
-    assert_nil save.first["codex_session_id"]
-    assert_includes @state["warnings"].join, "no active conversation"
+    snapshot = save
+    assert_nil codex_ids(snapshot).first
+    assert_includes snapshot["warnings"].join, "no active conversation"
   end
 
   def test_codex_matches_live_resumes_without_stealing_other_windows
@@ -299,9 +279,9 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
       ('#{IDS[4]}','/tmp',#{now},#{now},'codex-tui','exec',0),
       ('#{IDS[5]}','/tmp',#{now},#{now},'codex-tui','{}',0);
     SQL
-    panes = save("--current-window", "--no-scrollback")
-    assert_equal IDS[1..3], panes.map { |pane| pane["codex_session_id"] }, @state["warnings"].inspect
-    assert_equal 3, @state["detected_codex_sessions"].size
+    snapshot = save("--current-window", "--no-scrollback")
+    assert_equal IDS[1..3], codex_ids(snapshot), snapshot["warnings"].inspect
+    assert_equal 3, snapshot["detected_codex_sessions"].size
   end
 
   def test_matches_fresh_sessions_and_preserves_a_shared_directory
@@ -319,7 +299,8 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
       ('#{IDS[2]}','/tmp',1,#{now - 1},'codex-tui','cli',0);
     SQL
     capture(row(1), row(2), row(3))
-    assert_equal IDS[0..2], save.map { |p| p["codex_session_id"] }
+    snapshot = save
+    assert_equal IDS[0..2], codex_ids(snapshot)
   end
 
   def test_amp_claude_and_pi_use_their_own_session_files
@@ -332,10 +313,17 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
     SH
     write(".claude/sessions/11.json", pid: 11, sessionId: IDS[1], kind: "interactive", entrypoint: "cli")
     path = write("Pi's session.jsonl", type: "session", id: IDS[2])
-    write(".pi/agent/rz-sessions/12.json", pid: 12, startedAt: Time.now.to_i - 1, sessionId: IDS[2],
-          sessionFile: path, cwd: "/tmp/project")
+    write(
+      ".pi/agent/rz-sessions/12.json",
+      pid: 12,
+      startedAt: Time.now.to_i - 1,
+      sessionId: IDS[2],
+      sessionFile: path,
+      cwd: "/tmp/project"
+    )
     capture(row(1), row(2), row(3))
-    amp, claude, pi = save
+    snapshot = save
+    amp, claude, pi = first_tab(snapshot)["terminals"]
     assert_equal "T-#{IDS[0]}", amp["amp_thread_id"]
     assert_equal IDS[1], claude["claude_session_id"]
     assert_equal path, pi["pi_session_file"]
@@ -353,10 +341,10 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
     file = write("session.jsonl", type: "session", id: IDS[1])
     write(".pi/agent/rz-sessions/12.json", pid: 12, startedAt: 1, sessionId: IDS[1], sessionFile: file, cwd: "/tmp")
     capture(row(1), row(2))
-    save
-    assert_empty @state["detected_pi_sessions"]
-    assert_empty @state["detected_claude_sessions"]
-    assert_includes @state["warnings"].join, "--install-pi-extension"
+    snapshot = save
+    assert_empty snapshot["detected_pi_sessions"]
+    assert_empty snapshot["detected_claude_sessions"]
+    assert_includes snapshot["warnings"].join, "--install-pi-extension"
   end
 
   def test_embedded_pi_extension_only_replaces_managed_files
@@ -369,27 +357,105 @@ def test_only_foreground_jobs_are_captured_but_suspended_jobs_block_duplicates
     assert_equal "personal", File.read(file)
   end
 
-  def test_watchers_save_once_and_respect_the_owner
-    path = File.join(@root, "watchers/shell-#{Process.pid}.json")
-    [[], ["--all-windows"]].each_with_index do |flags, i|
-      name = "test#{i}"
-      cli("--watch", name, "--every", "15m", *flags)
-      begin
-        Timeout.timeout(8) do
-          sleep 0.05 until JSON.parse(File.read(path))["last_snapshot_id"]
-        end
-        state = JSON.parse(File.read(path))
-        snapshot = JSON.parse(File.read(File.join(@root, "snapshots", state["last_snapshot_id"], "state.json")))
-        assert_equal (i.zero? ? "window" : "all_windows"), snapshot["scope"]["type"]
-        refute snapshot["scrollback_captured"]
-        assert_includes cli("--watch-status"), "running"
-        assert_includes cli("--watch", "duplicate", "--every", "20s", success: false), "already owns watcher"
-        write("owner", "new process") if i == 1
-      ensure
-        cli("--watch-stop") if i.zero?
-        Timeout.timeout(8) { sleep 0.05 while File.exist?(path) }
-      end
-      assert_includes cli("--watch-status"), "No active watcher"
+  def test_current_window_watcher_stops_on_request
+    cli("--watch", "front", "--every", "15m")
+    begin
+      snapshot = first_watch_snapshot
+      assert_equal "window", snapshot["scope"]["type"]
+      refute snapshot["scrollback_captured"]
+      assert_includes cli("--watch-status"), "running"
+      assert_includes cli("--watch", "duplicate", "--every", "20s", success: false), "already owns watcher"
+    ensure
+      cli("--watch-stop")
     end
+    assert_watcher_stopped
+  end
+
+  def test_all_window_watcher_stops_when_its_shell_is_replaced
+    cli("--watch", "all", "--every", "15m", "--all-windows")
+    begin
+      snapshot = first_watch_snapshot
+      assert_equal "all_windows", snapshot["scope"]["type"]
+      refute snapshot["scrollback_captured"]
+      assert_includes cli("--watch-status"), "running"
+      assert_includes cli("--watch", "duplicate", "--every", "20s", success: false), "already owns watcher"
+    ensure
+      write("owner", "new process")
+    end
+    assert_watcher_stopped
+  end
+
+  private
+
+  def write(name, data)
+    path = File.join(@root, name)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.binwrite(path, data.is_a?(Hash) ? JSON.generate(data) : data)
+    path
+  end
+
+  def executable(name, body)
+    File.chmod(0700, write(name, "#!/bin/sh\nset -eu\n#{body}\n"))
+  end
+
+  def row(index, tty: index, cwd: "/tmp", title: "work", history: "", frame: [0, 0, 400, 600])
+    [1, "w1", "Work", -12, 0, 801, 600, 1, "t1", '"東京"', true, index, "p#{index}", title,
+     index == 1, cwd, history, "/dev/ttys#{tty}", *frame]
+  end
+
+  def capture(*rows)
+    write("rows", [HEADER, *rows].map { |r| r.join("\t") }.join("\n"))
+  end
+
+  def cli(*args, success: true)
+    out, err, status = Open3.capture3(@env, RZ, *args, chdir: @root, unsetenv_others: true)
+    assert_equal success, status.success?, "#{args.inspect} (#{status}): #{err} #{out[0, 150]}"
+    success ? out : err
+  end
+
+  def save(*args)
+    cli("--save", "work", *args)
+    file = Dir[File.join(@root, "snapshots/work_*/state.json")].fetch(0)
+    JSON.parse(File.read(file))
+  end
+
+  def first_tab(snapshot)
+    snapshot["windows"].first["tabs"].first
+  end
+
+  def codex_ids(snapshot)
+    first_tab(snapshot)["terminals"].map { |pane| pane["codex_session_id"] }
+  end
+
+  def codex_threads(rows)
+    FileUtils.mkdir_p(File.join(@root, ".codex"))
+    sql = <<~SQL
+      CREATE TABLE threads (id TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER,
+                            originator TEXT, source TEXT, archived INTEGER);
+      INSERT INTO threads VALUES #{rows}
+    SQL
+    assert system("/usr/bin/sqlite3", File.join(@root, ".codex/state_10.sqlite"), sql)
+  end
+
+  def watch_path
+    File.join(@root, "watchers/shell-#{Process.pid}.json")
+  end
+
+  def first_watch_snapshot
+    id = Timeout.timeout(8) do
+      loop do
+        state = JSON.parse(File.read(watch_path))
+        break state["last_snapshot_id"] if state["last_snapshot_id"]
+
+        sleep 0.05
+      end
+    end
+    path = File.join(@root, "snapshots", id, "state.json")
+    JSON.parse(File.read(path))
+  end
+
+  def assert_watcher_stopped
+    Timeout.timeout(8) { sleep 0.05 while File.exist?(watch_path) }
+    assert_includes cli("--watch-status"), "No active watcher"
   end
 end

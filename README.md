@@ -142,11 +142,12 @@ sources into one macOS executable. A small C adapter handles terminal width,
 the executable path and LZ4 scrollback. The binary includes the AppleScript
 files and the Pi extension.
 
-With the Xcode command line tools installed, run these commands from the
-repository root to build the compiler and `target/rz`.
+Spinel's build needs the Xcode command line tools and Ruby with Prism.
+Run these commands from the repository root to build `target/rz`.
 
 ```sh
-brew install lz4
+brew install lz4 ruby
+export PATH="$(brew --prefix ruby)/bin:$PATH"
 git clone --depth 1 --branch 2026.12.22.1 https://github.com/matz/spinel.git target/spinel
 make -C target/spinel deps
 make -C target/spinel -j4

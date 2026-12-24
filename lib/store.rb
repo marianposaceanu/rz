@@ -6,6 +6,7 @@ class Rz
   def disk_size(path)
     stat = File.lstat(path)
     return 0 if stat.symlink?
+
     total = stat.blocks * 512
     if stat.directory?
       Dir.children(path).each { |name| total += disk_size(File.join(path, name)) }
@@ -38,9 +39,11 @@ class Rz
 
   def entries
     return [] unless File.directory?(@snapshots)
+
     rows = []
     Dir.children(@snapshots).each do |name|
       next if name.start_with?(".")
+
       path = File.join(@snapshots, name)
       next unless File.lstat(path).directory?
       next unless File.file?(File.join(path, "state.json"))
@@ -56,6 +59,7 @@ class Rz
     raise snapshot["read_error"] if snapshot["read_error"]
     raise "unsupported snapshot version #{snapshot["version"]}" unless snapshot["version"] == SNAPSHOT_VERSION
     raise "snapshot has no windows" if snapshot.fetch("windows", []).empty?
+
     # Never schedule closing the original windows if a replacement would be empty.
     snapshot["windows"].each do |window|
       tabs = window.fetch("tabs", [])
@@ -68,10 +72,13 @@ class Rz
     rows = entries
     raise "no saved sessions; create one with rz --save NAME" if rows.empty?
     return rows.first unless selector
+
     exact = rows.find { |row| File.basename(row["path"]) == selector }
     return exact if exact
+
     match = rows.find { |row| row["name"] == selector || row["timestamp"] == selector }
     raise "no saved session matches #{selector.inspect}; run rz --list" unless match
+
     match
   end
 
@@ -79,15 +86,18 @@ class Rz
     rows = entries
     location = label("LOCATION", @snapshots)
     return box("SAVED WORKSPACES", ["No snapshots found.", location]) if rows.empty?
+
     if number > 0
       if number > rows.size
         raise "snapshot number #{number} is out of range; choose 1-#{rows.size} from rz --list"
       end
+
       return details(rows[number - 1], number)
     end
     lines = [storage_line(rows.size), ""]
     rows.each_with_index do |row, i|
       raise row["read_error"] if row["read_error"]
+
       lines << format("%02d  %s", i + 1, row["id"])
       size = bytes(disk_size(row["path"]))
       lines << "    #{display_time(row["saved_at"])}  |  #{layout_summary(row)}  |  #{size}"
@@ -101,6 +111,7 @@ class Rz
 
   def expired?(snapshot, cutoff)
     raise snapshot["read_error"] if snapshot["read_error"]
+
     time = saved_time(snapshot)
     raise "invalid timestamp" unless time
 

@@ -39,6 +39,7 @@ class Rz
   def command(*args)
     output, error, status = Open3.capture3(*args)
     raise "#{args.first} failed: #{(output + error).strip}" unless status.success?
+
     output.strip
   end
 
@@ -69,9 +70,10 @@ class Rz
     end
 
     atomic_write(@pi_extension, PI_EXTENSION)
-    box("PI SESSION SUPPORT", [
+    lines = [
       label("INSTALLED", @pi_extension),
       label("NEXT", "Run /reload in existing Pi terminals, or start Pi again.")
-    ])
+    ]
+    box("PI SESSION SUPPORT", lines)
   end
 end

@@ -46,6 +46,7 @@ class Rz
   def writer_locks
     path = File.join(@home, ".codex/thread-writer-locks")
     return {} unless File.directory?(path)
+
     directory = File.realpath(path)
     # lsof can return status 1 alongside valid records for open files.
     output = Open3.capture3("lsof", "-nP", "-a", "-c", "codex", "-Fn", "+d", directory).first
@@ -54,6 +55,7 @@ class Rz
       file = line.chomp.delete_prefix("n")
       next unless File.dirname(file) == directory
       next unless file.end_with?(".lock")
+
       id = File.basename(file, ".lock")
       locks[id] = File.mtime(file).to_i if id[UUID] == id && File.file?(file)
     end

@@ -16,6 +16,7 @@ class Rz
   def current_window_id
     id = command("osascript", "-e", 'tell application "Ghostty" to return id of first window as text')
     raise "Ghostty has no front window" if id.empty?
+
     id
   end
 
@@ -26,8 +27,10 @@ class Rz
     args.concat(["--window-id", window]) if window
     lines = command(*args).lines.map(&:chomp)
     raise "unexpected Ghostty capture format" unless lines.shift == HEADER.join("\t")
+
     if lines.empty?
       raise "Ghostty window #{window.inspect} is no longer available" if window
+
       raise "Ghostty has no restorable terminal surfaces"
     end
     rows = lines.map { |line| capture_row(line) }
@@ -38,6 +41,7 @@ class Rz
     # Titles are literal, even when they start with a quote. Empty final fields may be trimmed.
     values = line.split("\t", -1)
     raise "malformed Ghostty capture row" unless values.size.between?(15, HEADER.size)
+
     row = {}
     HEADER.each_with_index do |key, index|
       row[key] = capture_value(key, values[index].to_s)
@@ -48,9 +52,11 @@ class Rz
   def capture_value(key, value)
     if key.end_with?("_index")
       raise "invalid Ghostty capture index" unless value.match?(POSITIVE_INDEX)
+
       value.to_i
     elsif %w[tab_selected terminal_focused].include?(key)
       raise "invalid Ghostty capture flag" unless %w[true false].include?(value)
+
       value == "true"
     elsif key.match?(GEOMETRY_FIELD)
       Integer(value, 10) unless value.empty?
@@ -181,6 +187,7 @@ class Rz
     id = "#{name}_#{timestamp}"
     path = File.join(@snapshots, id)
     raise "snapshot already exists: #{id}" if File.exist?(path)
+
     snapshot = {
       "version" => SNAPSHOT_VERSION,
       "id" => id,

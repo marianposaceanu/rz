@@ -106,6 +106,7 @@ class Rz
       if !value.empty? && !value.match?(POSITIVE_INDEX)
         raise "use a number shown by rz --list"
       end
+
       list(value.to_i)
     when "clean"
       age = duration(value.empty? ? "7d" : value, minimum: 1)
@@ -142,15 +143,18 @@ class Rz
     until rest.empty?
       match = DURATION_PART.match(rest)
       raise "invalid duration: #{value}" unless match
+
       unit = match[2]
       unit = "s" if unit.empty?
       factor = UNITS[unit] || UNITS[unit.delete_suffix("s")]
       raise "invalid duration: #{value}" unless factor
+
       seconds += match[1].to_f * factor
       rest = match.post_match
     end
     raise "duration must be at least #{minimum} seconds" if seconds.round < minimum
     raise "duration too large" if seconds >= 2**63
+
     seconds.round
   end
 
@@ -192,6 +196,7 @@ class Rz
 
   def validate_name(name)
     return if name.match?(SNAPSHOT_NAME)
+
     raise "invalid snapshot name #{name.inspect}; use letters, numbers, dot, underscore, or dash"
   end
 end

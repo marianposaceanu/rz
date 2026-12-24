@@ -91,6 +91,7 @@ class RestorePlan
     if layout && leaves(layout).sort != (1..terminals.size).to_a
       raise "invalid split layout in tab #{suffix}"
     end
+
     terminals.each_with_index { |pane, i| configure("rzConfig#{suffix}_#{i + 1}", pane) }
     first = layout ? first_terminal(layout) : 1
     config = "rzConfig#{suffix}_#{first}"
@@ -145,6 +146,7 @@ class RestorePlan
 
   def append_split(lines, node, suffix)
     return if node["type"] == "leaf"
+
     first = "rzTerminal#{suffix}_#{first_terminal(node["first"])}"
     index = first_terminal(node["second"])
     second = "rzTerminal#{suffix}_#{index}"
@@ -223,6 +225,7 @@ class RestorePlan
     shell = "exec /bin/zsh -l"
     agent = Rz::FIELDS.keys.find { |name| pane[Rz::FIELDS[name]] }
     return shell unless agent
+
     id = pane[Rz::FIELDS[agent]]
     duplicate = @running.any? { |session| session["agent"] == agent && session["session_id"] == id }
     if duplicate

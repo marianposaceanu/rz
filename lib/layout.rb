@@ -62,11 +62,13 @@ class Rz
 
   def layout_directions(layout)
     return [] if layout["type"] == "leaf"
+
     [layout["direction"]] + layout_directions(layout.fetch("first")) + layout_directions(layout.fetch("second"))
   end
 
   def layout_suffix(tab)
     return "" unless tab["layout"]
+
     directions = layout_directions(tab["layout"])
     names = []
     names << "left/right" if directions.include?("horizontal")

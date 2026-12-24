@@ -25,6 +25,7 @@ class Rz
     output = command("osascript", "-e", 'tell application "Ghostty" to get tty of every terminal')
     output.split(", ").map do |tty|
       raise MISSING_TTY unless tty.start_with?("/dev/")
+
       tty.delete_prefix("/dev/")
     end
   end
@@ -105,6 +106,7 @@ class Rz
     ids = []
     probe("lsof", "-nP", "-p", pid.to_s, "-Fn").each_line do |line|
       next unless line.include?("/.cache/amp/logs/threads/")
+
       ids << line[AMP_THREAD] if line.rstrip.end_with?(".log")
     end
     ids = ids.compact.uniq
@@ -117,6 +119,7 @@ class Rz
     when "pi"
       record = tracked_pi(pid)
       return unless record
+
       job["cwd"] = record["cwd"]
       job["session_file"] = record["sessionFile"]
       job["session_id"] = record["sessionId"]
@@ -205,6 +208,7 @@ class Rz
     if session["agent"] == "codex" && !codex_directory_matches?(matches.first, session["cwd"])
       return "the Codex conversation directory does not match the pane"
     end
+
     "conversation already assigned" if claimed
   end
 end

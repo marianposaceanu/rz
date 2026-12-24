@@ -32,12 +32,14 @@ class Rz
 
   def display_width(text)
     return text.bytesize if text.ascii_only?
+
     text.each_char.sum { |char| [Platform.wcwidth(char.ord), 0].max }
   end
 
   def wrap(text, width)
     line = text.rstrip
     return [line] if display_width(line) <= width
+
     indent = line.match?(LABEL_PREFIX) ? 13 : line[/\A */].size
     prefix = " " * [indent, width - 1].min
     parts = []
@@ -49,6 +51,7 @@ class Rz
         used += display_width(char)
         space = cut if used == width + 1 && char == " "
         break if used > width
+
         cut += 1
         space = cut if char == " "
       end

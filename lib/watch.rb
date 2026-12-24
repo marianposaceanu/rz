@@ -22,6 +22,7 @@ class Rz
 
   def owner_alive?(pid, marker)
     return false if pid <= 1 || marker.to_s.empty?
+
     Process.kill(0, pid)
     marker == owner_start(pid)
   rescue SystemCallError
@@ -50,6 +51,7 @@ class Rz
   def interval_label(seconds)
     return "#{seconds / 3600}h" if seconds % 3600 == 0
     return "#{seconds / 60}m" if seconds % 60 == 0
+
     "#{seconds}s"
   end
 
@@ -58,12 +60,14 @@ class Rz
     owner = Process.ppid
     marker = owner_start(owner)
     raise "could not identify the owning shell" if marker.empty?
+
     FileUtils.mkdir_p(@watchers)
     path = watch_path(owner)
     previous = read_watch(path)
     if active_watch?(previous)
       raise "this shell already owns watcher #{previous["name"].inspect}; run rz --watch-status"
     end
+
     window = all_windows ? nil : current_window_id
     scope = all_windows ? ALL_WINDOWS : CURRENT_WINDOW
     token = SecureRandom.hex(16)
@@ -89,14 +93,15 @@ class Rz
     end
     atomic_write(path, JSON.pretty_generate(state))
 
-    box("WATCHER STARTED", [
+    lines = [
       label("NAME", name),
       label("EVERY", interval_label(seconds)),
       label("SCOPE", window ? "bound to Ghostty window #{window}" : "all Ghostty windows"),
       label("MODE", "fast snapshots; scrollback skipped"),
       label("OWNER", "shell PID #{owner}; watcher stops when this shell exits"),
       label("LOG", log)
-    ])
+    ]
+    box("WATCHER STARTED", lines)
   end
 
   def watch_status(stop:)
@@ -107,7 +112,7 @@ class Rz
     return stop_watch(path, state) if stop
 
     window = state["window_id"]
-    box("WATCHER STATUS", [
+    lines = [
       label("STATUS", "running"),
       label("NAME", state["name"]),
       label("EVERY", interval_label(state["interval_seconds"])),
@@ -119,7 +124,8 @@ class Rz
       label("NEXT SAVE", display_time(state["next_attempt_at"] || "pending")),
       label("LAST ERROR", state["last_error"] || "none"),
       label("LOG", state["log_path"])
-    ])
+    ]
+    box("WATCHER STATUS", lines)
   end
 
   def stop_watch(path, state)
@@ -127,6 +133,7 @@ class Rz
     Process.kill("TERM", pid)
     50.times do
       break unless owns_watch?(path, state["token"])
+
       sleep 0.1
     end
     title = active_watch?(state) ? "WATCHER STOP REQUESTED" : "WATCHER STOPPED"
@@ -135,6 +142,7 @@ class Rz
 
   def watch_worker(args)
     raise "invalid watcher arguments" unless args.size == 8
+
     token, name, seconds, owner, marker, scope, window, path = args
     validate_name(name)
     owner = Integer(owner, 10)
@@ -155,6 +163,7 @@ class Rz
     begin
       while !@stopping && owner_alive?(owner, marker)
         break unless owns_watch?(path, token)
+
         state["last_attempt_at"] = Time.now.iso8601(6)
         state.delete("last_error")
         atomic_write(path, JSON.pretty_generate(state))
@@ -162,6 +171,7 @@ class Rz
         success = system(*save_command)
         record_watch_result(state, name, seconds, success: success)
         break unless owns_watch?(path, token)
+
         atomic_write(path, JSON.pretty_generate(state))
         break unless wait_for_next_save(seconds, owner, marker)
       end
@@ -174,6 +184,7 @@ class Rz
     # The parent publishes state only after it knows the child's PID.
     40.times do
       break if owns_watch?(path, token)
+
       sleep 0.05
     end
     state = read_watch(path)

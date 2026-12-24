@@ -24,6 +24,7 @@ class Rz
     return count(seconds / 86400, "day") if seconds % 86400 == 0
     return count(seconds / 3600, "hour") if seconds % 3600 == 0
     return count(seconds / 60, "minute") if seconds % 60 == 0
+
     count(seconds, "second")
   end
 
@@ -32,6 +33,7 @@ class Rz
     unit = "B"
     %w[KiB MiB GiB TiB].each do |name|
       break if amount < 1024
+
       amount /= 1024
       unit = name
     end
@@ -67,12 +69,15 @@ class Rz
 
   def scrollback_summary(snapshot)
     return "skipped" unless snapshot["scrollback_captured"]
+
     files = panes(snapshot).count { |pane| pane["scrollback_file"] }
     return "none" if files.zero?
+
     original = snapshot["scrollback_bytes"]
     stored = snapshot["scrollback_stored_bytes"]
     text = count(files, "file")
     return "#{text} | plain text" if original.nil? || stored.nil?
+
     saving = original.zero? ? 0.0 : 100.0 * (1.0 - stored.to_f / original)
     change = format("%.1f%% %s", saving.abs, saving >= 0 ? "smaller" : "larger")
     "#{text} | LZ4 | #{bytes(original)} -> #{bytes(stored)} (#{change})"

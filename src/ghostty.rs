@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -55,6 +55,26 @@ pub fn version() -> Result<String> {
         "osascript",
         &["-e", "tell application \"Ghostty\" to get version"],
     )
+}
+
+pub fn terminal_ttys() -> Result<HashSet<String>> {
+    let ttys = command::run(
+        "osascript",
+        &[
+            "-e",
+            r#"tell application "Ghostty" to get tty of every terminal"#,
+        ],
+    )?;
+    if ttys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    ttys.split(", ")
+        .map(|tty| {
+            tty.strip_prefix("/dev/").map(str::to_owned).context(
+                "Ghostty did not report a terminal TTY. Check that Ghostty is at least 1.4.",
+            )
+        })
+        .collect()
 }
 
 pub fn current_window_id() -> Result<String> {
@@ -179,73 +199,46 @@ pub struct SnapshotInput<'a> {
     pub ghostty_version: String,
 }
 
+fn captured_terminal(row: &CaptureRow) -> Terminal {
+    let session = row.agent_session.as_ref();
+    let id = |agent| {
+        session
+            .filter(|s| s.agent == agent)
+            .map(|s| s.session_id.clone())
+    };
+    Terminal {
+        index: row.terminal_index,
+        id: Some(row.terminal_id.clone()),
+        name: row.terminal_name.clone(),
+        focused: row.terminal_focused,
+        working_directory: row.working_directory.to_string_lossy().into_owned(),
+        scrollback_file: row.scrollback_file.clone(),
+        codex_session_id: id(Agent::Codex),
+        amp_thread_id: id(Agent::Amp),
+        claude_session_id: id(Agent::Claude),
+        pi_session_id: id(Agent::Pi),
+        pi_session_file: session
+            .filter(|s| s.agent == Agent::Pi)
+            .and_then(|s| s.session_file.as_ref())
+            .map(|file| file.to_string_lossy().into_owned()),
+        frame: row.frame,
+    }
+}
+
 pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
-    let grouped_windows = input.rows.iter().fold(
-        BTreeMap::<usize, Vec<&CaptureRow>>::new(),
-        |mut grouped, row| {
-            grouped.entry(row.window_index).or_default().push(row);
-            grouped
-        },
-    );
-    let windows = grouped_windows
-        .into_iter()
-        .map(|(window_index, window_rows)| {
-            let first = window_rows[0];
-            let grouped_tabs = window_rows.iter().fold(
-                BTreeMap::<usize, Vec<&&CaptureRow>>::new(),
-                |mut grouped, row| {
-                    grouped.entry(row.tab_index).or_default().push(row);
-                    grouped
-                },
-            );
-            let tabs = grouped_tabs
-                .into_iter()
-                .map(|(tab_index, mut tab_rows)| {
-                    tab_rows.sort_by_key(|row| row.terminal_index);
-                    let first = *tab_rows[0];
-                    let terminals = tab_rows
-                        .into_iter()
-                        .map(|row| {
-                            let mut terminal = Terminal {
-                                index: row.terminal_index,
-                                id: Some(row.terminal_id.clone()),
-                                name: row.terminal_name.clone(),
-                                focused: row.terminal_focused,
-                                working_directory: row
-                                    .working_directory
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                scrollback_file: row.scrollback_file.clone(),
-                                codex_session_id: None,
-                                amp_thread_id: None,
-                                claude_session_id: None,
-                                pi_session_id: None,
-                                pi_session_file: None,
-                                frame: row.frame,
-                            };
-                            if let Some(session) = &row.agent_session {
-                                match session.agent {
-                                    Agent::Amp => {
-                                        terminal.amp_thread_id = Some(session.session_id.clone())
-                                    }
-                                    Agent::Codex => {
-                                        terminal.codex_session_id = Some(session.session_id.clone())
-                                    }
-                                    Agent::Claude => {
-                                        terminal.claude_session_id =
-                                            Some(session.session_id.clone())
-                                    }
-                                    Agent::Pi => {
-                                        terminal.pi_session_id = Some(session.session_id.clone());
-                                        terminal.pi_session_file = session
-                                            .session_file
-                                            .as_ref()
-                                            .map(|path| path.to_string_lossy().into_owned());
-                                    }
-                                }
-                            }
-                            terminal
-                        })
+    let mut rows = input.rows.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|r| (r.window_index, r.tab_index, r.terminal_index));
+    let windows = rows
+        .chunk_by(|a, b| a.window_index == b.window_index)
+        .map(|window| {
+            let first = window[0];
+            let tabs = window
+                .chunk_by(|a, b| a.tab_index == b.tab_index)
+                .map(|tab| {
+                    let first = tab[0];
+                    let terminals = tab
+                        .iter()
+                        .map(|row| captured_terminal(row))
                         .collect::<Vec<_>>();
                     let layout = if terminals.len() == 1 {
                         Some(Layout::Leaf {
@@ -259,7 +252,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
                             .and_then(|frames| Layout::infer(&frames))
                     };
                     Tab {
-                        index: tab_index,
+                        index: first.tab_index,
                         id: Some(first.tab_id.clone()),
                         name: first.tab_name.clone(),
                         selected: first.tab_selected,
@@ -269,7 +262,7 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
                 })
                 .collect();
             Window {
-                index: window_index,
+                index: first.window_index,
                 id: Some(first.window_id.clone()),
                 name: first.window_name.clone(),
                 position: first
@@ -285,30 +278,14 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
         })
         .collect::<Vec<_>>();
     let tabs_count = windows.iter().map(|window| window.tabs.len()).sum();
-    let detected_codex_sessions = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Codex)
-        .cloned()
-        .collect();
-    let detected_amp_threads = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Amp)
-        .cloned()
-        .collect();
-    let detected_claude_sessions = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Claude)
-        .cloned()
-        .collect();
-    let detected_pi_sessions = input
-        .process_sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Pi)
-        .cloned()
-        .collect();
+    let detected = |agent| {
+        input
+            .process_sessions
+            .iter()
+            .filter(|s| s.agent == agent)
+            .cloned()
+            .collect()
+    };
     let mut warnings = input.warnings;
     for window in &windows {
         for tab in &window.tabs {
@@ -340,10 +317,10 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
             None => Scope::AllWindows,
         },
         windows,
-        detected_codex_sessions,
-        detected_amp_threads,
-        detected_claude_sessions,
-        detected_pi_sessions,
+        detected_codex_sessions: detected(Agent::Codex),
+        detected_amp_threads: detected(Agent::Amp),
+        detected_claude_sessions: detected(Agent::Claude),
+        detected_pi_sessions: detected(Agent::Pi),
         warnings,
         limitations: vec![
             "Pane bounds are restored for the saved window size; macOS window constraints can limit an exact match."

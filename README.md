@@ -29,8 +29,9 @@ brew update
 brew upgrade rz
 ```
 
-`rz` requires macOS and a recent Ghostty release with its AppleScript API
-enabled:
+Saving workspaces and checking for duplicate sessions with `--keep-existing`
+require Ghostty 1.4 or newer on macOS. Snapshots saved with earlier versions
+remain readable. Turn on the AppleScript API in Ghostty's configuration.
 
 ```ini
 macos-applescript = true
@@ -129,9 +130,14 @@ adjustments. Snapshots created before this support lack split geometry; save a
 fresh snapshot to preserve the layout.
 
 When a terminal is running Codex, [Amp](https://ampcode.com/), Claude Code, or [Pi](https://pi.dev/),
-`rz` associates the process with that exact Ghostty terminal. Restore uses
-`codex resume` for a Codex conversation, `amp threads continue` for an Amp
-thread, `claude --resume` for a Claude Code session, and `pi --session` with the
+`rz` matches the foreground agent to its pane using the terminal device (TTY).
+Panes can share titles and working directories. Suspended jobs still count
+when checking for duplicates during a restore. If no pane reports a TTY, the
+save fails. If only some panes lack a TTY or a match is ambiguous, `rz` warns
+and saves those panes without an agent to resume.
+
+Restore uses `codex resume` for a Codex conversation, `amp threads continue` for
+an Amp thread, `claude --resume` for a Claude Code session, and `pi --session` with the
 exact saved session file for Pi. If the same session is
 still running during an additive restore, `rz` opens a plain shell instead of
 starting a duplicate.
@@ -156,8 +162,7 @@ attached to a terminal whose title is that thread's directory name. Subagent and
 <id>`) is reserved for that process, and `-C` is honoured. The older open rollout
 file remains a fallback. Claude Code sessions come from
 `~/.claude/sessions/<pid>.json`; background sessions and sessions started by an
-IDE or the SDK are ignored. On Ghostty versions that expose the terminal TTY,
-Codex panes are matched by TTY before directory/title fallback.
+IDE or the SDK are ignored.
 
 ### Pi sessions
 
@@ -177,12 +182,9 @@ start time under `~/.pi/agent/rz-sessions/`. It updates the mapping when session
 start, switch, fork, or reload, and removes it on shutdown. `PI_CODING_AGENT_DIR`
 overrides the Pi configuration directory for both the installer and session lookup.
 
-`rz` matches each Pi process to its Ghostty terminal by TTY, so identical titles
-and multiple sessions in one directory are supported. Pi support requires a
-Ghostty version exposing terminal TTYs through AppleScript. Custom session IDs
-and storage directories work because restore uses the exact file path. Ephemeral
-(`--no-session`), noninteractive, and RPC sessions are not resumed. The original
-Pi session files must remain available; snapshots do not copy conversations.
+Custom Pi session IDs and storage directories work because restore uses the
+exact file path. Restore skips ephemeral (`--no-session`), noninteractive and
+RPC sessions. Keep the original Pi session files available for restore.
 If a Pi session cannot be identified, the snapshot includes a warning instead of
 guessing a conversation.
 

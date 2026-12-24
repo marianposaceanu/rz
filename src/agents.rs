@@ -12,12 +12,12 @@ use serde::Deserialize;
 
 use crate::{
     command,
-    model::{Agent, AgentSession, CaptureRow, SessionKey, Snapshot},
+    model::{Agent, AgentSession, CaptureRow},
     pi,
 };
 
 static PROCESS_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$").expect("valid process regex")
+    Regex::new(r"^\s*(\d+)\s+(\S+)\s+(\S+)\s+(.+)$").expect("valid process regex")
 });
 static UUID_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -34,8 +34,6 @@ static CODEX_CD_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 static AMP_THREAD_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"(?i)T-{}", UUID_PATTERN.as_str())).expect("valid Amp thread regex")
 });
-static SHELL_PROMPT_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[^\s@]+@[^\s:]+:").expect("valid shell prompt regex"));
 static CODEX_ROLLOUT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r"\s(/.*rollout-[^ ]+-({})\.jsonl)\s*$",
@@ -47,8 +45,8 @@ static CODEX_ROLLOUT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 struct Process {
     pid: u32,
-    ppid: u32,
     tty: String,
+    foreground: bool,
     command: String,
 }
 
@@ -56,16 +54,22 @@ const CODEX_START_TOLERANCE_SECONDS: i64 = 10;
 
 pub fn running_sessions(
     home: &Path,
-    warning_ttys: Option<&HashSet<String>>,
+    ttys: &HashSet<String>,
+    capture_ttys: Option<&HashSet<String>>,
 ) -> Result<(Vec<AgentSession>, Vec<String>)> {
-    let output = command::run("ps", &["-axwwo", "pid=,ppid=,tty=,command="])?;
-    let processes = parse_processes(&output);
+    let output = command::run("ps", &["-axwwo", "pid=,tty=,stat=,command="])?;
+    let mut processes = parse_processes(&output, ttys);
     let codex_threads = codex_assignments(home, &processes, process_cwd);
+    // Reserve threads across windows and suspended jobs. An additive restore
+    // must avoid duplicates even when the existing agent is in the background.
+    if capture_ttys.is_some() {
+        processes.retain(|process| process.foreground);
+    }
     let mut pi_sessions = HashMap::new();
     let mut warnings = Vec::new();
     let agent_dir = pi::config_dir(home);
-    for process in ghostty_attached(&processes)
-        .into_iter()
+    for process in processes
+        .iter()
         .filter(|process| executable_named(&process.command, "pi"))
     {
         match process_started_at(process.pid)
@@ -74,7 +78,7 @@ pub fn running_sessions(
             Some(session) => {
                 pi_sessions.insert(process.pid, session);
             }
-            None if warning_ttys.is_none_or(|ttys| ttys.contains(&process.tty)) => {
+            None if capture_ttys.is_none_or(|ttys| ttys.contains(&process.tty)) => {
                 let action = if agent_dir.join("extensions/rz-session-tracker.ts").is_file() {
                     "Run /reload in Pi, then save again. Ephemeral sessions cannot resume."
                 } else {
@@ -86,7 +90,7 @@ pub fn running_sessions(
         }
     }
     let mut sessions = discover_sessions(
-        &output,
+        &processes,
         |pid| {
             pi_sessions
                 .get(&pid)
@@ -123,25 +127,24 @@ pub fn running_sessions(
             session.session_file = Some(tracked.session_file.clone());
         }
     }
-    warnings.extend(missing_codex_warnings(&processes, &sessions, warning_ttys));
+    warnings.extend(missing_codex_warnings(&processes, &sessions, capture_ttys));
     Ok((sessions, warnings))
 }
 
 fn missing_codex_warnings(
     processes: &[Process],
     sessions: &[AgentSession],
-    warning_ttys: Option<&HashSet<String>>,
+    capture_ttys: Option<&HashSet<String>>,
 ) -> Vec<String> {
     let saved_ttys = sessions
         .iter()
         .filter(|session| session.agent == Agent::Codex)
         .map(|session| session.tty.as_str())
         .collect::<HashSet<_>>();
-    ghostty_attached(processes)
-        .into_iter()
+    processes.iter()
         .filter(|process| codex_process(&process.command))
         .filter(|process| !saved_ttys.contains(process.tty.as_str()))
-        .filter(|process| warning_ttys.is_none_or(|ttys| ttys.contains(&process.tty)))
+        .filter(|process| capture_ttys.is_none_or(|ttys| ttys.contains(&process.tty)))
         .map(|process| process.tty.as_str())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -154,13 +157,12 @@ fn missing_codex_warnings(
 }
 
 fn discover_sessions(
-    ps_output: &str,
+    processes: &[Process],
     mut cwd_for_pid: impl FnMut(u32) -> Option<PathBuf>,
     mut id_for_process: impl FnMut(u32, Agent, &str, &Path) -> Option<String>,
 ) -> Vec<AgentSession> {
-    let processes = parse_processes(ps_output);
-    ghostty_attached(&processes)
-        .into_iter()
+    processes
+        .iter()
         .filter_map(|process| {
             let agent = if codex_process(&process.command) {
                 Agent::Codex
@@ -188,37 +190,21 @@ fn discover_sessions(
         .collect()
 }
 
-/// Interactive processes that live in a Ghostty terminal: they have a tty and, when Ghostty is
-/// running, descend from it.
-fn ghostty_attached(processes: &[Process]) -> Vec<&Process> {
-    let by_pid = processes
-        .iter()
-        .map(|process| (process.pid, process))
-        .collect::<HashMap<_, _>>();
-    let ghostty_pids = processes
-        .iter()
-        .filter(|process| ghostty_process(&process.command))
-        .map(|process| process.pid)
-        .collect::<HashSet<_>>();
-    processes
-        .iter()
-        .filter(|process| {
-            process.tty != "??"
-                && (ghostty_pids.is_empty() || descends_from(process, &ghostty_pids, &by_pid))
-        })
-        .collect()
-}
-
-fn parse_processes(output: &str) -> Vec<Process> {
+// Keep processes on Ghostty TTYs, including agent children of login wrappers.
+// A terminal's reported PID can be the process group leader instead of the agent.
+fn parse_processes(output: &str, ttys: &HashSet<String>) -> Vec<Process> {
     output
         .lines()
         .filter_map(|line| {
-            let captures = PROCESS_PATTERN.captures(line)?;
+            let fields = PROCESS_PATTERN.captures(line)?;
+            if !ttys.contains(&fields[2]) {
+                return None;
+            }
             Some(Process {
-                pid: captures[1].parse().ok()?,
-                ppid: captures[2].parse().ok()?,
-                tty: captures[3].to_owned(),
-                command: captures[4].to_owned(),
+                pid: fields[1].parse().ok()?,
+                tty: fields[2].to_owned(),
+                foreground: fields[3].contains('+'),
+                command: fields[4].to_owned(),
             })
         })
         .collect()
@@ -246,29 +232,6 @@ fn executable_named(command: &str, name: &str) -> bool {
         .next()
         .and_then(|program| Path::new(program).file_name())
         .is_some_and(|program| program == name)
-}
-
-fn ghostty_process(command: &str) -> bool {
-    command.contains("/Ghostty.app/Contents/MacOS/ghostty")
-}
-
-fn descends_from(
-    process: &Process,
-    ancestors: &HashSet<u32>,
-    processes: &HashMap<u32, &Process>,
-) -> bool {
-    let mut seen = HashSet::new();
-    let mut parent = process.ppid;
-    while parent > 0 && seen.insert(parent) {
-        if ancestors.contains(&parent) {
-            return true;
-        }
-        let Some(process) = processes.get(&parent) else {
-            return false;
-        };
-        parent = process.ppid;
-    }
-    false
 }
 
 fn process_cwd(pid: u32) -> Option<PathBuf> {
@@ -413,8 +376,8 @@ fn codex_assignments(
     processes: &[Process],
     mut cwd_for_pid: impl FnMut(u32) -> Option<PathBuf>,
 ) -> HashMap<u32, CodexMatch> {
-    let attached = ghostty_attached(processes)
-        .into_iter()
+    let attached = processes
+        .iter()
         .filter(|process| codex_process(&process.command))
         .collect::<Vec<_>>();
     // A thread named on a command line belongs to that process and to nobody else.
@@ -716,368 +679,67 @@ fn parse_elapsed_seconds(value: &str) -> Option<i64> {
     Some(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
 }
 
+/// Ghostty 1.4 exposes the same TTY as ps. Never move an agent across
+/// terminals to fill a gap, even if its title and working directory match.
 pub fn assign_sessions(
     rows: &[CaptureRow],
     sessions: &[AgentSession],
-    snapshots_dir: &Path,
     warn_for_all_sessions: bool,
 ) -> (HashMap<String, AgentSession>, Vec<String>) {
     let mut assignments = HashMap::new();
-    let mut remaining = sessions.to_vec();
-
-    for (row, tty) in rows
-        .iter()
-        .filter_map(|row| row_tty(row).map(|tty| (row, tty)))
-    {
-        let candidates = remaining
-            .iter()
-            .filter(|session| {
-                session.tty == tty
-                    && (session.agent == Agent::Pi
-                        || (session.agent == Agent::Codex
-                            && (row.working_directory == session.cwd
-                                || title_names_directory(&row.terminal_name, &session.cwd)
-                                || (row.working_directory.as_os_str().is_empty()
-                                    && title_matches_cwd(
-                                        &row.terminal_name,
-                                        &session.cwd,
-                                        session.agent,
-                                    )))))
-            })
-            .collect::<Vec<_>>();
-        if let [session] = candidates.as_slice() {
-            let session = (*session).clone();
-            assignments.insert(row.terminal_id.clone(), session.clone());
-            remove_session(&mut remaining, &session.key());
-        }
-    }
-
-    let mut ordered = remaining
-        .iter()
-        .filter(|session| session.agent != Agent::Pi)
-        .cloned()
-        .collect::<Vec<_>>();
-    ordered.sort_by_key(|session| (session.agent, tty_number(&session.tty)));
-    for session in ordered {
-        let candidate = rows.iter().find(|row| {
-            !assignments.contains_key(&row.terminal_id)
-                && codex_tty_compatible(row, &session)
-                && row.working_directory == session.cwd
-                && agent_title(&row.terminal_name, &session.cwd, session.agent)
-        });
-        if let Some(row) = candidate {
-            assignments.insert(row.terminal_id.clone(), session.clone());
-            remove_session(&mut remaining, &session.key());
-        }
-    }
-
-    let directories = remaining
-        .iter()
-        .filter(|session| session.agent != Agent::Pi)
-        .map(|session| session.cwd.clone())
-        .collect::<BTreeSet<_>>();
-    for cwd in directories {
-        let mut cwd_sessions = remaining
-            .iter()
-            .filter(|session| session.cwd == cwd && session.agent != Agent::Pi)
-            .cloned()
-            .collect::<Vec<_>>();
-        if cwd_sessions
-            .iter()
-            .map(|session| session.agent)
-            .collect::<HashSet<_>>()
-            .len()
-            > 1
-        {
-            continue;
-        }
-        cwd_sessions.sort_by_key(|session| tty_number(&session.tty));
-        let matching_codex = cwd_sessions
-            .first()
-            .is_some_and(|session| session.agent == Agent::Codex);
-        let candidates = rows
-            .iter()
-            .filter(|row| {
-                !assignments.contains_key(&row.terminal_id)
-                    // Codex panes with a known matching TTY were already
-                    // handled above. Never assign a different Codex to them.
-                    && (!matching_codex || row_tty(row).is_none())
-                    && row.working_directory == cwd
-                    && !shell_title(&row.terminal_name)
-            })
-            .collect::<Vec<_>>();
-        for (session, row) in cwd_sessions.into_iter().zip(candidates) {
-            assignments.insert(row.terminal_id.clone(), session.clone());
-            remove_session(&mut remaining, &session.key());
-        }
-    }
-
-    let groups = remaining
-        .iter()
-        .filter(|session| session.agent != Agent::Pi)
-        .map(|session| (session.agent, session.cwd.clone()))
-        .collect::<BTreeSet<_>>();
-    for (agent, cwd) in groups {
-        let grouped = remaining
-            .iter()
-            .filter(|session| session.agent == agent && session.cwd == cwd)
-            .cloned()
-            .collect::<Vec<_>>();
-        if grouped.len() != 1 {
-            continue;
-        }
-        let candidates = rows
-            .iter()
-            .filter(|row| {
-                !assignments.contains_key(&row.terminal_id)
-                    && codex_tty_compatible(row, &grouped[0])
-                    && if row.working_directory.as_os_str().is_empty() {
-                        title_matches_cwd(&row.terminal_name, &cwd, agent)
-                    } else {
-                        title_names_directory(&row.terminal_name, &cwd)
-                    }
-            })
-            .collect::<Vec<_>>();
-        if candidates.len() == 1 {
-            let session = &grouped[0];
-            assignments.insert(candidates[0].terminal_id.clone(), session.clone());
-            remove_session(&mut remaining, &session.key());
-        }
-    }
-
-    let historical_names = historical_terminal_names(&remaining, snapshots_dir);
-    for session in remaining.clone() {
-        if session.agent == Agent::Pi {
-            continue;
-        }
-        let Some(previous_name) = historical_names.get(&session.key()) else {
-            continue;
-        };
-        let candidates = rows
-            .iter()
-            .filter(|row| {
-                !assignments.contains_key(&row.terminal_id)
-                    && codex_tty_compatible(row, &session)
-                    && row.working_directory.as_os_str().is_empty()
-                    && stable_title(&row.terminal_name) == stable_title(previous_name)
-            })
-            .collect::<Vec<_>>();
-        if candidates.len() == 1 {
-            assignments.insert(candidates[0].terminal_id.clone(), session.clone());
-            remove_session(&mut remaining, &session.key());
-        }
-    }
-
     let mut warnings = Vec::new();
-    for session in &remaining {
-        let available = rows
+    let mut claimed = HashSet::new();
+    for session in sessions {
+        let tty = session.tty.as_str();
+        let mut panes = rows
             .iter()
-            .filter(|row| !assignments.contains_key(&row.terminal_id))
-            .collect::<Vec<_>>();
-        let title_candidates = available
-            .iter()
-            .filter(|row| {
-                row.working_directory.as_os_str().is_empty()
-                    && codex_tty_compatible(row, session)
-                    && title_matches_cwd(&row.terminal_name, &session.cwd, session.agent)
-            })
-            .collect::<Vec<_>>();
-        let tty_matches = rows
-            .iter()
-            .any(|row| row_tty(row) == Some(session.tty.as_str()));
-        if !warn_for_all_sessions && title_candidates.is_empty() && !tty_matches {
-            continue;
-        }
-        let exact_cwd_exists = available
-            .iter()
-            .any(|row| row.working_directory == session.cwd);
-        let ambiguous_agents = remaining.iter().any(|other| {
-            other.key() != session.key() && other.cwd == session.cwd && other.agent != session.agent
-        });
-        let reason = if session.agent == Agent::Pi {
-            "Ghostty did not expose a unique matching TTY; Pi requires Ghostty terminal TTY support"
-        } else if session.agent == Agent::Codex
-            && !tty_matches
-            && rows.iter().any(|row| row_tty(row).is_some())
-        {
-            "Ghostty exposed no terminal with the matching TTY"
-        } else if ambiguous_agents && exact_cwd_exists {
-            "multiple agent types share this directory and terminal titles do not identify them"
-        } else if title_candidates.len() > 1 {
-            "multiple blank-directory Ghostty terminals have matching project titles"
-        } else {
-            "Ghostty exposed no terminal with that directory, a unique matching project title, or a unique prior session title"
+            .filter(|row| row.tty.trim_start_matches("/dev/") == tty);
+        let reason = match panes.next() {
+            None if !warn_for_all_sessions => continue,
+            None => "no pane with the matching TTY",
+            Some(_) if panes.next().is_some() => "multiple panes report the same TTY",
+            Some(_) if sessions.iter().filter(|other| other.tty == tty).count() != 1 => {
+                "multiple agents share this TTY"
+            }
+            Some(row)
+                if session.agent == Agent::Codex && !codex_directory_matches(row, session) =>
+            {
+                "the Codex conversation directory does not match the pane"
+            }
+            Some(_) if !claimed.insert(session.key()) => "conversation already assigned",
+            Some(row) => {
+                assignments.insert(row.terminal_id.clone(), session.clone());
+                continue;
+            }
         };
         warnings.push(format!(
-            "{} {} {} on {} in {} was not matched: {reason}; it will not auto-resume",
+            "{} {} {} on {tty} was not matched: {reason}. It will not auto-resume.",
             session.agent.label(),
             session.agent.unit(),
-            session.session_id,
-            session.tty,
-            session.cwd.display()
+            session.session_id
         ));
     }
-
     (assignments, warnings)
 }
 
-/// Directory/title fallback is for Ghostty versions without a terminal TTY.
-/// A known but different TTY belongs to a different terminal.
-fn codex_tty_compatible(row: &CaptureRow, session: &AgentSession) -> bool {
-    session.agent != Agent::Codex || row_tty(row).is_none_or(|tty| tty == session.tty)
-}
-
-fn row_tty(row: &CaptureRow) -> Option<&str> {
-    let tty = row.tty.trim_start_matches("/dev/");
-    (!matches!(tty, "" | "??" | "missing value")).then_some(tty)
-}
-
-fn remove_session(sessions: &mut Vec<AgentSession>, key: &SessionKey) {
-    sessions.retain(|session| session.key() != *key);
-}
-
-fn historical_terminal_names(
-    sessions: &[AgentSession],
-    snapshots_dir: &Path,
-) -> HashMap<SessionKey, String> {
-    let mut wanted = sessions
-        .iter()
-        .map(AgentSession::key)
-        .collect::<HashSet<_>>();
-    let mut names = HashMap::new();
-    if wanted.is_empty() {
-        return names;
+// A TTY identifies the pane. Check the directory too since the shared
+// server can leave several candidate Codex threads for the same process.
+fn codex_directory_matches(row: &CaptureRow, session: &AgentSession) -> bool {
+    if row.working_directory == session.cwd {
+        return true;
     }
-    let Ok(entries) = fs::read_dir(snapshots_dir) else {
-        return names;
+    let Some(name) = session.cwd.file_name().and_then(|n| n.to_str()) else {
+        return false;
     };
-    let mut paths = entries
-        .flatten()
-        .map(|entry| entry.path().join("state.json"))
-        .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
-    paths.sort_by_key(|path| {
-        fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-    });
-    paths.reverse();
-    for path in paths {
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(snapshot) = serde_json::from_str::<Snapshot>(&content) else {
-            continue;
-        };
-        for terminal in snapshot.terminals() {
-            let Some(session) = terminal.session() else {
-                continue;
-            };
-            let key = session.key();
-            if wanted.contains(&key) && !terminal.name.is_empty() {
-                names.insert(key.clone(), terminal.name.clone());
-                wanted.remove(&key);
-            }
-        }
-        if wanted.is_empty() {
-            break;
-        }
+    let title = row.terminal_name.trim();
+    if title == name || !row.working_directory.as_os_str().is_empty() {
+        return title == name;
     }
-    names
-}
-
-/// The terminal title is exactly the directory's name, as Codex sets it for the thread it runs.
-fn title_names_directory(title: &str, cwd: &Path) -> bool {
-    cwd.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|basename| title.trim() == basename)
-}
-
-fn title_matches_cwd(title: &str, cwd: &Path, agent: Agent) -> bool {
-    let basename = cwd
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let title = title.trim();
-    let starts_with_braille = title
-        .chars()
-        .next()
-        .is_some_and(|character| ('\u{2800}'..='\u{28ff}').contains(&character));
-    title == basename
-        || title.ends_with(&format!("| {basename}"))
-        || (starts_with_braille && title.ends_with(&format!(" {basename}")))
-        || (agent == Agent::Codex
-            && title.to_ascii_lowercase().contains("codex")
-            && title.contains(basename))
-        || (agent == Agent::Amp && amp_title(title) && title.contains(basename))
-        || (title.contains("Action Required") && title.contains(basename))
-}
-
-fn agent_title(title: &str, cwd: &Path, agent: Agent) -> bool {
-    if agent == Agent::Amp {
-        return amp_title(title);
-    }
-    if agent == Agent::Claude {
-        return claude_title(title);
-    }
-    let basename = cwd
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let starts_with_braille = title
-        .chars()
-        .next()
-        .is_some_and(|character| ('\u{2800}'..='\u{28ff}').contains(&character));
-    title.contains("Action Required")
-        || title.to_ascii_lowercase().contains("codex")
-        || title == basename
-        || title.ends_with(&format!("| {basename}"))
-        || (starts_with_braille && !amp_title(title))
-}
-
-fn amp_title(title: &str) -> bool {
-    let normalized = title.trim().to_ascii_lowercase();
-    normalized == "amp" || normalized.contains(" - amp - ") || normalized.ends_with(" - amp")
-}
-
-fn claude_title(title: &str) -> bool {
-    let title = title.trim();
-    let normalized = title.to_ascii_lowercase();
-    normalized == "claude"
-        || normalized.starts_with("claude ")
-        || normalized.contains(" - claude")
-        || title.starts_with("✳ ")
-        || title.starts_with("◑ ")
-}
-
-fn shell_title(title: &str) -> bool {
-    let normalized = title.trim();
-    normalized.starts_with('~')
-        || normalized.starts_with('/')
-        || normalized.starts_with("…/")
-        || SHELL_PROMPT_PATTERN.is_match(normalized)
-}
-
-fn stable_title(title: &str) -> &str {
-    let title = title.trim();
-    match title.chars().next() {
-        Some(character) if ('\u{2800}'..='\u{28ff}').contains(&character) => {
-            title[character.len_utf8()..].trim_start()
-        }
-        _ => title,
-    }
-}
-
-fn tty_number(tty: &str) -> u32 {
-    let digits = tty
-        .chars()
-        .rev()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>();
-    digits.parse().unwrap_or(1_000_000)
+    title.ends_with(&format!("| {name}"))
+        || (title.starts_with(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+            && title.ends_with(&format!(" {name}")))
+        || ((title.to_ascii_lowercase().contains("codex") || title.contains("Action Required"))
+            && title.contains(name))
 }
 
 #[cfg(test)]
@@ -1351,18 +1013,14 @@ mod tests {
 
     #[test]
     fn a_session_resumed_from_elsewhere_attaches_only_to_a_terminal_titled_with_its_directory() {
-        let snapshots = TempDir::new().unwrap();
         let scraper = session(Agent::Codex, "ttys000", "/Users/me/work/scraper", CODEX_ID);
-        let rows = vec![
+        let mut rows = vec![
             row("home-shell", "marian", "/Users/me"),
             row("scraper-tab", "scraper", "/Users/me"),
         ];
-        let (assigned, _) = assign_sessions(
-            &rows,
-            std::slice::from_ref(&scraper),
-            snapshots.path(),
-            false,
-        );
+        rows[0].tty = "ttys001".into();
+        rows[1].tty = "ttys000".into();
+        let (assigned, _) = assign_sessions(&rows, std::slice::from_ref(&scraper), false);
         assert_eq!(
             assigned.get("scraper-tab").map(|s| s.session_id.as_str()),
             Some(CODEX_ID)
@@ -1371,9 +1029,8 @@ mod tests {
 
         let fresh_but_misattributed =
             session(Agent::Codex, "ttys001", "/Users/me/work/fws-cms", "wrong");
-        let rows = vec![row("home-shell", "marian", "/Users/me")];
-        let (assigned, _) =
-            assign_sessions(&rows, &[fresh_but_misattributed], snapshots.path(), false);
+        let rows = &rows[..1];
+        let (assigned, _) = assign_sessions(rows, &[fresh_but_misattributed], false);
         assert!(assigned.is_empty());
     }
 
@@ -1396,7 +1053,6 @@ mod tests {
 
     #[test]
     fn matches_pi_sessions_by_tty_even_with_identical_titles_and_directories() {
-        let temp = TempDir::new().unwrap();
         let mut first = row("first", "π - project", "/tmp/project");
         first.tty = "/dev/ttys002".into();
         let mut second = row("second", "π - project", "/tmp/project");
@@ -1405,72 +1061,85 @@ mod tests {
             session(Agent::Pi, "ttys001", "/tmp/project", "one"),
             session(Agent::Pi, "ttys002", "/tmp/project", "two"),
         ];
-        let (assigned, warnings) = assign_sessions(&[first, second], &sessions, temp.path(), true);
+        let (assigned, warnings) = assign_sessions(&[first, second], &sessions, true);
         assert!(warnings.is_empty());
         assert_eq!(assigned["first"].session_id, "two");
         assert_eq!(assigned["second"].session_id, "one");
 
         let rows = [row("unknown-tty", "π - project", "/tmp/project")];
-        let (assigned, warnings) = assign_sessions(&rows, &sessions, temp.path(), true);
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert!(assigned.is_empty());
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].contains("TTY"));
     }
 
     #[test]
-    fn matches_codex_sessions_by_tty_instead_of_tab_order() {
-        let temp = TempDir::new().unwrap();
-        let mut first = row("first", "project", "/tmp/project");
-        first.tty = "/dev/ttys002".into();
-        let mut second = row("second", "project", "/tmp/project");
-        second.tty = "/dev/ttys001".into();
-        let sessions = [
-            session(Agent::Codex, "ttys001", "/tmp/project", "one"),
-            session(Agent::Codex, "ttys002", "/tmp/project", "two"),
-        ];
-        let (assigned, warnings) = assign_sessions(&[first, second], &sessions, temp.path(), true);
-        assert!(warnings.is_empty());
-        assert_eq!(assigned["first"].session_id, "two");
-        assert_eq!(assigned["second"].session_id, "one");
+    fn matches_sessions_by_tty_when_pane_order_is_reversed() {
+        for agent in Agent::ALL {
+            let mut left = row("left", "Review", "/tmp/project");
+            left.tty = "/dev/ttys002".into();
+            let mut right = row("right", "Review", "/tmp/project");
+            right.tty = "/dev/ttys001".into();
+            let sessions = [
+                session(agent, "ttys001", "/tmp/project", "one"),
+                session(agent, "ttys002", "/tmp/project", "two"),
+            ];
+            let (assigned, warnings) = assign_sessions(&[left, right], &sessions, true);
+            assert!(warnings.is_empty());
+            assert_eq!(assigned["left"].session_id, "two");
+            assert_eq!(assigned["right"].session_id, "one");
+        }
     }
 
     #[test]
     fn does_not_attach_codex_from_another_window_to_a_pane_with_a_different_tty() {
-        let temp = TempDir::new().unwrap();
         let mut pane = row("other", "project", "/tmp/project");
         pane.tty = "/dev/ttys002".into();
         let sessions = [session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID)];
-        let (assigned, warnings) = assign_sessions(&[pane], &sessions, temp.path(), false);
+        let (assigned, warnings) = assign_sessions(&[pane], &sessions, false);
         assert!(assigned.is_empty());
         assert!(warnings.is_empty());
     }
 
     #[test]
     fn still_requires_directory_evidence_for_a_cross_directory_codex_match() {
-        let temp = TempDir::new().unwrap();
         let mut pane = row("pane", "other", "/tmp/other");
         pane.tty = "/dev/ttys001".into();
         let sessions = [session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID)];
-        let (assigned, warnings) =
-            assign_sessions(std::slice::from_ref(&pane), &sessions, temp.path(), true);
+        let (assigned, warnings) = assign_sessions(std::slice::from_ref(&pane), &sessions, true);
         assert!(assigned.is_empty());
         assert_eq!(warnings.len(), 1);
         pane.terminal_name = "project".into();
-        let (assigned, warnings) = assign_sessions(&[pane], &sessions, temp.path(), true);
+        let (assigned, warnings) = assign_sessions(&[pane], &sessions, true);
         assert_eq!(assigned["pane"].session_id, CODEX_ID);
         assert!(warnings.is_empty());
     }
 
     #[test]
+    fn distinguishes_foreground_agents_from_suspended_jobs_on_the_same_tty() {
+        let processes = parse_processes(
+            "100 ttys001 T codex\n200 ttys001 Ss+ /usr/bin/login\n201 ttys001 S+ codex",
+            &HashSet::from(["ttys001".into()]),
+        );
+        let agents: Vec<_> = processes
+            .iter()
+            .filter(|p| codex_process(&p.command))
+            .collect();
+        assert_eq!(agents.len(), 2);
+        assert!(!agents[0].foreground);
+        assert!(agents[1].foreground);
+    }
+
+    #[test]
     fn discovers_interactive_pi_but_not_rpc_or_background_pi() {
-        let ps = "100 1 ?? /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
-                  200 100 ttys001 /bin/zsh -l\n\
-                  300 200 ttys001 pi\n\
-                  400 200 ttys002 pi-rpc\n\
-                  500 200 ?? pi\n\
-                  600 1 ttys003 pi";
+        let ps = "100 ?? Ss /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
+                  200 ttys001 S+ /bin/zsh -l\n\
+                  300 ttys001 S+ pi\n\
+                  400 ttys002 S+ pi-rpc\n\
+                  500 ?? S+ pi\n\
+                  600 ttys003 S+ pi";
         let sessions = discover_sessions(
-            ps,
+            &parse_processes(ps, &HashSet::from(["ttys001".into(), "ttys002".into()])),
             |_| Some("/tmp/project".into()),
             |_, _, _, _| Some("pi-session".into()),
         );
@@ -1480,19 +1149,23 @@ mod tests {
 
     #[test]
     fn discovery_only_inspects_supported_ghostty_agents() {
-        let ps = " 100 1 ?? /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
-                  200 100 ttys016 /bin/zsh -l\n\
-                  300 200 ttys016 amp\n\
-                  310 300 ?? /opt/homebrew/Cellar/ampcode/0.0.1/bin/amp run /tmp/plugin-runtime.ts\n\
-                  350 200 ttys017 claude\n\
-                  360 350 ?? claude bg-pty-host --bg-pty-host /tmp/spare.pty.sock\n\
-                  400 200 ttys016 /usr/bin/sleep 60\n\
-                  600 1 ?? /Users/me/.local/bin/claude daemon run\n\
-                  700 200 ttys018 /opt/homebrew/lib/node_modules/@openai/codex/vendor/bin/codex\n\
-                  800 1 ?? /Users/me/.codex/packages/app-server-daemon/bin/codex app-server daemon";
+        let ps = " 100 ?? Ss /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
+                  200 ttys016 Ss /bin/zsh -l\n\
+                  300 ttys016 S+ amp\n\
+                  310 ?? S+ /opt/homebrew/Cellar/ampcode/0.0.1/bin/amp run /tmp/plugin-runtime.ts\n\
+                  350 ttys017 S+ claude\n\
+                  360 ?? S+ claude bg-pty-host --bg-pty-host /tmp/spare.pty.sock\n\
+                  400 ttys016 S+ /usr/bin/sleep 60\n\
+                  600 ?? S+ /Users/me/.local/bin/claude daemon run\n\
+                  699 ttys018 Ss+ /usr/bin/login\n\
+                  700 ttys018 S+ /opt/homebrew/lib/node_modules/@openai/codex/vendor/bin/codex\n\
+                  800 ?? S+ /Users/me/.codex/packages/app-server-daemon/bin/codex app-server daemon";
         let mut inspected = Vec::new();
         let sessions = discover_sessions(
-            ps,
+            &parse_processes(
+                ps,
+                &HashSet::from(["ttys016".into(), "ttys017".into(), "ttys018".into()]),
+            ),
             |pid| {
                 inspected.push(pid);
                 Some("/Users/me/project".into())
@@ -1533,13 +1206,14 @@ mod tests {
     #[test]
     fn warns_for_visible_codex_processes_when_no_session_was_found() {
         let processes = parse_processes(
-            "100 1 ?? /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
-             200 100 ttys001 /bin/zsh -l\n\
-             300 200 ttys001 /opt/homebrew/bin/codex\n\
-             400 100 ttys002 codex\n\
-             500 100 ttys003 codex exec\n\
-             600 100 ?? codex app-server daemon\n\
-             700 1 ttys004 codex",
+            "100 ?? Ss /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
+             200 ttys001 S+ /bin/zsh -l\n\
+             300 ttys001 S+ /opt/homebrew/bin/codex\n\
+             400 ttys002 S+ codex\n\
+             500 ttys003 S+ codex exec\n\
+             600 ?? S+ codex app-server daemon\n\
+             700 ttys004 S+ codex",
+            &HashSet::from(["ttys001".into(), "ttys002".into(), "ttys003".into()]),
         );
         let sessions = [session(Agent::Codex, "ttys001", "/p", CODEX_ID)];
         let warnings = missing_codex_warnings(&processes, &sessions, None);
@@ -1551,84 +1225,64 @@ mod tests {
     }
 
     #[test]
-    fn skips_shell_titled_terminals_when_pairing_by_directory() {
-        let cwd = "/Users/me/fws-cms";
-        let rows = vec![
-            row("shell", "marian@MBAM4:~/work/fws-cms", cwd),
-            row("path", "~/work/fws-cms", cwd),
-            row("agent", "set-default-model", cwd),
-        ];
-        let session = session(Agent::Claude, "ttys013", cwd, CLAUDE_ID);
-        let temp = TempDir::new().unwrap();
-        let (assigned, warnings) =
-            assign_sessions(&rows, std::slice::from_ref(&session), temp.path(), true);
-        assert_eq!(assigned.len(), 1);
-        assert_eq!(assigned["agent"], session);
+    fn pairs_all_agents_by_tty_with_custom_titles_in_the_same_directory() {
+        let mut rows = Vec::new();
+        let mut sessions = Vec::new();
+        for (i, agent) in Agent::ALL.into_iter().enumerate() {
+            let tty = format!("ttys{i:03}");
+            let mut pane = row(&tty, "Custom title", "/shared");
+            pane.tty = format!("/dev/{tty}");
+            rows.push(pane);
+            sessions.push(session(agent, &tty, "/shared", &tty));
+        }
+        rows.reverse();
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert!(warnings.is_empty());
+        for session in sessions {
+            assert_eq!(assigned[&session.tty], session);
+        }
     }
 
     #[test]
-    fn matches_agent_titles_in_the_same_directory() {
-        let cwd = "/Users/me/dot-files";
-        let rows = vec![
-            row("amp-terminal", "⣒ display task - amp - ~/dot-files", cwd),
-            row("claude-terminal", "✳ Implement session restore", cwd),
-            row("codex-terminal", "codex | dot-files", cwd),
-        ];
-        let amp = session(Agent::Amp, "ttys016", cwd, AMP_ID);
-        let claude = session(Agent::Claude, "ttys017", cwd, CLAUDE_ID);
-        let codex = session(Agent::Codex, "ttys004", cwd, CODEX_ID);
-        let temp = TempDir::new().unwrap();
-        let (assigned, warnings) = assign_sessions(
-            &rows,
-            &[codex.clone(), amp.clone(), claude.clone()],
-            temp.path(),
-            true,
-        );
-        assert_eq!(assigned["amp-terminal"], amp);
-        assert_eq!(assigned["claude-terminal"], claude);
-        assert_eq!(assigned["codex-terminal"], codex);
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn refuses_ambiguous_cross_agent_matching() {
-        let cwd = "/Users/me/dot-files";
-        let rows = vec![row("one", "shell one", cwd), row("two", "shell two", cwd)];
+    fn refuses_ambiguous_tty_instead_of_guessing_by_title() {
+        let mut pane = row("one", "claude", "/tmp");
+        pane.tty = "/dev/ttys001".into();
         let sessions = [
-            session(Agent::Codex, "ttys004", cwd, CODEX_ID),
-            session(Agent::Amp, "ttys016", cwd, AMP_ID),
+            session(Agent::Claude, "ttys001", "/tmp", CLAUDE_ID),
+            session(Agent::Amp, "ttys001", "/tmp", AMP_ID),
         ];
-        let temp = TempDir::new().unwrap();
-        let (assigned, warnings) = assign_sessions(&rows, &sessions, temp.path(), true);
+        let (assigned, warnings) = assign_sessions(&[pane], &sessions, true);
         assert!(assigned.is_empty());
         assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn refuses_duplicate_pane_ttys_and_duplicate_thread_ids() {
+        let mut a = row("one", "project", "/tmp/project");
+        a.tty = "/dev/ttys001".into();
+        let mut b = a.clone();
+        b.terminal_id = "two".into();
+        let sessions = [
+            session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID),
+            session(Agent::Codex, "ttys002", "/tmp/project", CODEX_ID),
+        ];
         assert!(
-            warnings
-                .iter()
-                .all(|warning| warning.contains("multiple agent types"))
+            assign_sessions(&[a.clone(), b.clone()], &sessions, true)
+                .0
+                .is_empty()
         );
+        b.tty = "/dev/ttys002".into();
+        let (assigned, warnings) = assign_sessions(&[a, b], &sessions, true);
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]
-    fn matches_one_blank_cwd_by_unique_project_title() {
-        let rows = vec![row("terminal", "fws-docs", "")];
-        let session = session(Agent::Codex, "ttys002", "/Users/me/fws-docs", CODEX_ID);
-        let temp = TempDir::new().unwrap();
-        let (assigned, warnings) =
-            assign_sessions(&rows, std::slice::from_ref(&session), temp.path(), true);
-        assert_eq!(assigned["terminal"], session);
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn does_not_guess_between_duplicate_blank_titles() {
-        let rows = vec![row("one", "fws-docs", ""), row("two", "fws-docs", "")];
-        let session = session(Agent::Codex, "ttys002", "/Users/me/fws-docs", CODEX_ID);
-        let temp = TempDir::new().unwrap();
-        let (assigned, warnings) = assign_sessions(&rows, &[session], temp.path(), true);
+    fn never_attaches_by_title_when_tty_is_missing() {
+        let pane = row("unknown", "project", "/tmp/project");
+        let sessions = [session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID)];
+        let (assigned, warnings) = assign_sessions(&[pane], &sessions, true);
         assert!(assigned.is_empty());
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("multiple blank-directory"));
     }
 }

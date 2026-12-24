@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     env,
     ffi::OsString,
     fs,
@@ -162,30 +162,32 @@ impl App {
             }
             bail!("Ghostty has no restorable terminal surfaces");
         }
-        let warning_ttys = target_window_id.map(|_| {
-            rows.iter()
-                .map(|row| row.tty.trim_start_matches("/dev/").to_owned())
-                .collect::<HashSet<_>>()
-        });
-        let (process_sessions, discovery_warnings) =
-            agents::running_sessions(&self.home, warning_ttys.as_ref())?;
-        let (assignments, mut warnings) = agents::assign_sessions(
-            &rows,
-            &process_sessions,
-            &self.snapshots.root,
-            target_window_id.is_none(),
-        );
+        let captured = rows
+            .iter()
+            .filter_map(|row| row.tty.strip_prefix("/dev/"))
+            .map(str::to_owned)
+            .collect::<HashSet<_>>();
+        if captured.is_empty() {
+            bail!("No terminal TTYs available. Saving requires Ghostty 1.4 or newer.");
+        }
+        // Reserve threads in other windows even for a single-window snapshot.
+        let all_ttys = target_window_id
+            .map(|_| ghostty::terminal_ttys())
+            .transpose()?;
+        let (process_sessions, discovery_warnings) = agents::running_sessions(
+            &self.home,
+            all_ttys.as_ref().unwrap_or(&captured),
+            Some(&captured),
+        )?;
+        let (assignments, mut warnings) =
+            agents::assign_sessions(&rows, &process_sessions, target_window_id.is_none());
+        if captured.len() != rows.len() {
+            warnings.push(
+                "Some panes do not have a unique terminal TTY. Their agents cannot resume.".into(),
+            );
+        }
         warnings.extend(discovery_warnings);
-        let windows_with_geometry = rows.iter().fold(BTreeMap::new(), |mut windows, row| {
-            windows
-                .entry(row.window_index)
-                .or_insert(row.has_geometry());
-            windows
-        });
-        if windows_with_geometry
-            .values()
-            .any(|has_geometry| !has_geometry)
-        {
+        if rows.iter().any(|row| !row.has_geometry()) {
             warnings.push(
                 "window geometry unavailable; grant your shell Accessibility permission".into(),
             );
@@ -303,7 +305,7 @@ impl App {
         let running_sessions = if options.close_existing {
             HashSet::new()
         } else {
-            agents::running_sessions(&self.home, None)?
+            agents::running_sessions(&self.home, &ghostty::terminal_ttys()?, None)?
                 .0
                 .into_iter()
                 .map(|session| session.key())

@@ -2,7 +2,7 @@ class Rz
   def restore(selector, dry_run:, keep_existing:)
     snapshot = resolve(selector)
     validate_snapshot(snapshot)
-    return preview(snapshot, keep_existing) if dry_run
+    return preview(snapshot, keep_existing: keep_existing) if dry_run
 
     running = keep_existing ? running_sessions(terminal_ttys) : []
     plan = RestorePlan.new(snapshot["path"], @executable, @home, keep_existing, running)

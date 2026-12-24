@@ -1,8 +1,11 @@
 class Rz
   HEADER = %w[window_index window_id window_name window_x window_y window_width window_height
               tab_index tab_id tab_name tab_selected terminal_index terminal_id terminal_name
-              terminal_focused working_directory scrollback_path tty pane_x pane_y pane_width pane_height]
-  DIMENSIONS = %w[x y width height]
+              terminal_focused working_directory scrollback_path tty pane_x pane_y pane_width pane_height].freeze
+  DIMENSIONS = %w[x y width height].freeze
+  GEOMETRY_FIELD = /_(?:x|y|width|height)\z/.freeze
+
+  private
 
   def ghostty_version
     command("osascript", "-e", 'tell application "Ghostty" to get version')
@@ -16,7 +19,7 @@ class Rz
     id
   end
 
-  def capture_rows(scrollback, window)
+  def capture_rows(window, scrollback:)
     script = @script_dir ? File.read(File.join(@script_dir, "snapshot-capture.applescript")) : CAPTURE
     args = ["osascript", "-e", "#{script}\n#{GEOMETRY}", "--"]
     args << "--no-scrollback" unless scrollback
@@ -27,7 +30,8 @@ class Rz
       raise "Ghostty window #{window.inspect} is no longer available" if window
       raise "Ghostty has no restorable terminal surfaces"
     end
-    lines.map { |line| capture_row(line) }.sort_by { |row| row.values_at("window_index", "tab_index", "terminal_index") }
+    rows = lines.map { |line| capture_row(line) }
+    rows.sort_by { |row| row.values_at("window_index", "tab_index", "terminal_index") }
   end
 
   def capture_row(line)
@@ -36,30 +40,38 @@ class Rz
     raise "malformed Ghostty capture row" unless values.size.between?(15, HEADER.size)
     row = {}
     HEADER.each_with_index do |key, index|
-      value = values[index].to_s
-      if key.end_with?("_index")
-        raise "invalid Ghostty capture index" unless value.match?(/\A[1-9]\d*\z/)
-        value = value.to_i
-      elsif %w[tab_selected terminal_focused].include?(key)
-        raise "invalid Ghostty capture flag" unless %w[true false].include?(value)
-        value = value == "true"
-      elsif key.match?(/_(?:x|y|width|height)\z/)
-        value = value.empty? ? nil : Integer(value, 10)
-      end
-      row[key] = value
+      row[key] = capture_value(key, values[index].to_s)
     end
     row
+  end
+
+  def capture_value(key, value)
+    if key.end_with?("_index")
+      raise "invalid Ghostty capture index" unless value.match?(POSITIVE_INDEX)
+      value.to_i
+    elsif %w[tab_selected terminal_focused].include?(key)
+      raise "invalid Ghostty capture flag" unless %w[true false].include?(value)
+      value == "true"
+    elsif key.match?(GEOMETRY_FIELD)
+      Integer(value, 10) unless value.empty?
+    else
+      value
+    end
   end
 
   def compress_scrollback(rows, staging, snapshot)
     total = stored = 0
     rows.each do |row|
       source = row["scrollback_path"]
-      next unless File.file?(source) && File.size(source) > 0
+      next unless File.file?(source)
+      next if File.size(source).zero?
+
       file = format("scrollback/window-%02d-tab-%02d-terminal-%02d.txt.lz4",
                     row["window_index"], row["tab_index"], row["terminal_index"])
       destination = File.join(staging, file)
-      raise "failed to compress scrollback" unless Platform.rz_compress(source, destination).zero?
+      result = Platform.rz_compress(source, destination)
+      raise "failed to compress scrollback" unless result.zero?
+
       total += File.size(source)
       stored += File.size(destination)
       row["scrollback_file"] = file
@@ -98,47 +110,67 @@ class Rz
     if first["window_width"] && first["window_height"]
       window["size"] = { "width" => first["window_width"], "height" => first["window_height"] }
     end
-    window["tabs"] = rows.group_by { |row| row["tab_index"] }.values.map do |group|
-      tab = identity(group.first, "tab")
-      tab["selected"] = group.first["tab_selected"]
-      tab["terminals"] = group.map { |row| terminal(row, assignments[row["terminal_id"]]) }
-      layout = infer_layout(tab["terminals"])
-      if layout
-        tab["layout"] = layout
-      else
-        warnings << "Split layout for tab #{window["index"]}.#{tab["index"]} was unavailable; unzoom panes and grant Accessibility permission before saving. It will restore as right-hand splits."
-      end
-      tab
-    end
+    tabs = rows.group_by { |row| row["tab_index"] }
+    window["tabs"] = tabs.values.map { |group| capture_tab(group, assignments, warnings) }
     window
   end
 
-  def populate(snapshot, window, staging)
-    rows = capture_rows(snapshot["scrollback_captured"], window)
-    ttys = rows.map { |row| row["tty"] }.grep(/\A\/dev\//).map { |tty| tty.delete_prefix("/dev/") }.uniq
-    raise "No terminal TTYs available. Saving requires Ghostty 1.4 or newer." if ttys.empty?
+  def capture_tab(rows, assignments, warnings)
+    first = rows.first
+    tab = identity(first, "tab")
+    tab["selected"] = first["tab_selected"]
+    tab["terminals"] = rows.map { |row| terminal(row, assignments[row["terminal_id"]]) }
+    layout = infer_layout(tab["terminals"])
+    if layout
+      tab["layout"] = layout
+    else
+      number = "#{first["window_index"]}.#{tab["index"]}"
+      warnings << "Split layout for tab #{number} was unavailable; unzoom panes and grant " \
+                  "Accessibility permission before saving. It will restore as right-hand splits."
+    end
+    tab
+  end
+
+  def captured_ttys(rows)
+    devices = rows.map { |row| row["tty"] }.select { |tty| tty.start_with?("/dev/") }
+    raise "No terminal TTYs available. Saving requires Ghostty 1.4 or newer." if devices.empty?
+
+    devices.map { |tty| tty.delete_prefix("/dev/") }.uniq
+  end
+
+  def capture_windows(snapshot, window, staging)
+    scrollback = snapshot["scrollback_captured"]
+    rows = capture_rows(window, scrollback: scrollback)
+    ttys = captured_ttys(rows)
     discovery = []
     all_ttys = window ? terminal_ttys : ttys
     sessions = running_sessions(all_ttys, captured: ttys, warnings: discovery)
-    compress_scrollback(rows, staging, snapshot) if snapshot["scrollback_captured"]
+    compress_scrollback(rows, staging, snapshot) if scrollback
+
     warnings = []
     assignments = assign_sessions(rows, sessions, warnings: warnings)
-    warnings << "Some panes do not have a unique terminal TTY. Their agents cannot resume." if ttys.size != rows.size
+    if ttys.size != rows.size
+      warnings << "Some panes do not have a unique terminal TTY. Their agents cannot resume."
+    end
     warnings.concat(discovery)
     if rows.any? { |row| DIMENSIONS.any? { |key| !row["window_#{key}"] } }
       warnings << "window geometry unavailable; grant your shell Accessibility permission"
     end
-    snapshot["windows"] = rows.group_by { |row| row["window_index"] }.values.map do |group|
-      capture_window(group, assignments, warnings)
-    end
+
+    windows = rows.group_by { |row| row["window_index"] }
+    snapshot["windows"] = windows.values.map { |group| capture_window(group, assignments, warnings) }
     snapshot["warnings"] = warnings
     snapshot["tabs_count"] = tabs(snapshot).size
     snapshot["terminals_count"] = rows.size
-    sessions = assignments.values if window
+    record_sessions(snapshot, window ? assignments.values : sessions)
+  end
+
+  def record_sessions(snapshot, sessions)
+    by_agent = sessions.group_by { |session| session["agent"] }
     FIELDS.each_key do |agent|
-      group = sessions.select { |s| s["agent"] == agent }.sort_by { |s| s["tty"] }
+      group = by_agent.fetch(agent, []).sort_by { |session| session["tty"] }
       unit = agent == "amp" ? "threads" : "sessions"
-      snapshot["detected_#{agent}_#{unit}"] = group.uniq { |s| s["session_id"] }
+      snapshot["detected_#{agent}_#{unit}"] = group.uniq { |session| session["session_id"] }
     end
   end
 
@@ -149,30 +181,48 @@ class Rz
     id = "#{name}_#{timestamp}"
     path = File.join(@snapshots, id)
     raise "snapshot already exists: #{id}" if File.exist?(path)
-    scope = window ? { "type" => "window", "window_id" => window } : { "type" => "all_windows" }
-    limitations = [
+    snapshot = {
+      "version" => SNAPSHOT_VERSION,
+      "id" => id,
+      "name" => name,
+      "timestamp" => timestamp,
+      "ghostty_version" => version,
+      "rz_version" => VERSION,
+      "scrollback_captured" => scrollback,
+      "scope" => window ? { "type" => "window", "window_id" => window } : { "type" => "all_windows" },
+      "limitations" => snapshot_limitations(scrollback: scrollback)
+    }
+    publish_snapshot(snapshot, window, path)
+    snapshot["path"] = path
+    saved(snapshot)
+  end
+
+  def snapshot_limitations(scrollback:)
+    history = if scrollback
+                "Scrollback restores as plain text output, without original styling or interactive state."
+              else
+                "Scrollback was intentionally skipped for this fast snapshot."
+              end
+    [
       "Pane bounds are restored for the saved window size; macOS window constraints can limit an exact match.",
-      scrollback ? "Scrollback restores as plain text output, without original styling or interactive state." :
-        "Scrollback was intentionally skipped for this fast snapshot.",
+      history,
       "Only Codex, Amp, Claude, and Pi sessions are resumed; arbitrary child processes are not reconstructible."
     ]
-    snapshot = { "version" => 1, "id" => id, "name" => name, "timestamp" => timestamp,
-                 "ghostty_version" => version, "rz_version" => VERSION, "scrollback_captured" => scrollback,
-                 "scope" => scope, "limitations" => limitations }
+  end
+
+  def publish_snapshot(snapshot, window, path)
     FileUtils.mkdir_p(@snapshots)
     staging = File.join(@snapshots, ".rz-#{SecureRandom.hex(12)}")
     Dir.mkdir(staging, 0700)
     begin
       Dir.mkdir(File.join(staging, "scrollback"))
-      populate(snapshot, window, staging)
+      capture_windows(snapshot, window, staging)
       snapshot["saved_at"] = Time.now.iso8601(6)
       atomic_write(File.join(staging, "state.json"), JSON.pretty_generate(snapshot))
       File.rename(staging, path)
     ensure
       FileUtils.remove_entry(staging) if File.directory?(staging)
     end
-    snapshot["path"] = path
-    saved(snapshot)
   end
 
   def saved(snapshot)
@@ -181,7 +231,8 @@ class Rz
       window["tabs"].each do |tab|
         terms = tab["terminals"]
         lines << label("TAB #{window["index"]}.#{tab["index"]}", title(tab))
-        lines << label("", "#{count(terms.size, "pane")}#{layout_suffix(tab)} | #{session_summary(terms, false)}")
+        sessions = session_summary(terms, include_empty: false)
+        lines << label("", "#{count(terms.size, "pane")}#{layout_suffix(tab)} | #{sessions}")
       end
     end
     box("WORKSPACE SAVED", lines + ["", label("LOCATION", snapshot["path"])] + warnings(snapshot))

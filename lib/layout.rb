@@ -1,6 +1,11 @@
 class Rz
-  # The first valid cut separates two rectangles spanning the entire other axis.
-  # Accessibility rounds pane coordinates to points and includes a thin divider.
+  SPLIT_AXES = {
+    "horizontal" => %w[x width y height],
+    "vertical" => %w[y height x width]
+  }.freeze
+
+  private
+
   def bounds(terminals)
     frames = terminals.map { |pane| pane["frame"] }
     x = frames.map { |f| f["x"] }.min
@@ -10,27 +15,46 @@ class Rz
     { "x" => x, "y" => y, "width" => right - x, "height" => bottom - y }
   end
 
+  def usable_frame?(pane)
+    frame = pane["frame"]
+    frame && frame["width"].positive? && frame["height"].positive?
+  end
+
+  # Accessibility rounds coordinates to points and includes a thin divider.
+  def spans_window?(side, full, across, span)
+    (side[across] - full[across]).abs <= 1 && (side[span] - full[span]).abs <= 1
+  end
+
   def infer_layout(terminals)
     return { "type" => "leaf", "terminal" => terminals.first["index"] } if terminals.size == 1
-    return nil unless terminals.all? { |p| p["frame"] && p["frame"]["width"] > 0 && p["frame"]["height"] > 0 }
+    return nil unless terminals.all? { |pane| usable_frame?(pane) }
+
     full = bounds(terminals)
-    [["horizontal", "x", "width", "y", "height"], ["vertical", "y", "height", "x", "width"]].each do |axis|
-      direction, start, size, across, span = axis
-      cuts = terminals.map { |p| p["frame"][start] + p["frame"][size] }
+    SPLIT_AXES.each do |direction, axis|
+      start, size, across, span = axis
+      cuts = terminals.map { |pane| pane["frame"][start] + pane["frame"][size] }
       cuts.uniq.sort.each do |cut|
-        left, right = terminals.partition { |p| p["frame"][start] + p["frame"][size] <= cut }
+        left, right = terminals.partition { |pane| pane["frame"][start] + pane["frame"][size] <= cut }
         next if right.empty?
-        a = bounds(left)
-        b = bounds(right)
-        next unless (b[start] - cut).between?(0, 2)
-        next unless [a, b].all? do |side|
-          (side[across] - full[across]).abs <= 1 && (side[span] - full[span]).abs <= 1
-        end
+
+        left_bounds = bounds(left)
+        right_bounds = bounds(right)
+        next unless (right_bounds[start] - cut).between?(0, 2)
+        next unless spans_window?(left_bounds, full, across, span)
+        next unless spans_window?(right_bounds, full, across, span)
+
         first = infer_layout(left)
         second = infer_layout(right)
-        next unless first && second
-        return { "type" => "split", "direction" => direction, "first_size" => a[size],
-                 "total_size" => full[size], "first" => first, "second" => second }
+        next if !first || !second
+
+        return {
+          "type" => "split",
+          "direction" => direction,
+          "first_size" => left_bounds[size],
+          "total_size" => full[size],
+          "first" => first,
+          "second" => second
+        }
       end
     end
     nil

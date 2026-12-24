@@ -1,4 +1,6 @@
 class Rz
+  SNAPSHOT_VERSION = 1
+
   private
 
   def disk_size(path)
@@ -52,7 +54,7 @@ class Rz
 
   def validate_snapshot(snapshot)
     raise snapshot["read_error"] if snapshot["read_error"]
-    raise "unsupported snapshot version #{snapshot["version"]}" unless snapshot["version"] == 1
+    raise "unsupported snapshot version #{snapshot["version"]}" unless snapshot["version"] == SNAPSHOT_VERSION
     raise "snapshot has no windows" if snapshot.fetch("windows", []).empty?
     # Never schedule closing the original windows if a replacement would be empty.
     snapshot["windows"].each do |window|
@@ -89,7 +91,7 @@ class Rz
       lines << format("%02d  %s", i + 1, row["id"])
       size = bytes(disk_size(row["path"]))
       lines << "    #{display_time(row["saved_at"])}  |  #{layout_summary(row)}  |  #{size}"
-      lines << "    #{session_summary(panes(row), true)}"
+      lines << "    #{session_summary(panes(row), include_empty: true)}"
       count = row.fetch("warnings", []).size
       lines << "    #{count} warning(s); inspect with rz --list #{i + 1}" if count > 0
       lines << ""

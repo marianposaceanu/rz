@@ -1,6 +1,12 @@
 class Rz
-  FIELDS = { "codex" => "codex_session_id", "amp" => "amp_thread_id",
-             "claude" => "claude_session_id", "pi" => "pi_session_id" }
+  FIELDS = {
+    "codex" => "codex_session_id",
+    "amp" => "amp_thread_id",
+    "claude" => "claude_session_id",
+    "pi" => "pi_session_id"
+  }.freeze
+
+  private
 
   def tabs(snapshot)
     snapshot.fetch("windows", []).flat_map { |window| window.fetch("tabs", []) }
@@ -39,17 +45,20 @@ class Rz
   end
 
   def layout_summary(snapshot)
-    [count(snapshot.fetch("windows", []).size, "window"), count(tabs(snapshot).size, "tab"),
-     count(panes(snapshot).size, "pane")].join(" | ")
+    [
+      count(snapshot.fetch("windows", []).size, "window"),
+      count(tabs(snapshot).size, "tab"),
+      count(panes(snapshot).size, "pane")
+    ].join(" | ")
   end
 
-  def session_summary(terminals, all)
+  def session_summary(terminals, include_empty:)
     parts = []
     FIELDS.each do |agent, key|
       n = terminals.count { |pane| pane[key] }
-      parts << "#{agent.capitalize} #{n}" if all || n > 0
+      parts << "#{agent.capitalize} #{n}" if include_empty || n > 0
     end
-    parts.empty? ? "no saved agent sessions" : parts.join(all ? " | " : ", ")
+    parts.empty? ? "no saved agent sessions" : parts.join(include_empty ? " | " : ", ")
   end
 
   def storage_line(n)
@@ -63,7 +72,7 @@ class Rz
     original = snapshot["scrollback_bytes"]
     stored = snapshot["scrollback_stored_bytes"]
     text = count(files, "file")
-    return "#{text} | plain text" unless original && stored
+    return "#{text} | plain text" if original.nil? || stored.nil?
     saving = original.zero? ? 0.0 : 100.0 * (1.0 - stored.to_f / original)
     change = format("%.1f%% %s", saving.abs, saving >= 0 ? "smaller" : "larger")
     "#{text} | LZ4 | #{bytes(original)} -> #{bytes(stored)} (#{change})"
@@ -71,11 +80,13 @@ class Rz
 
   def summary(snapshot)
     window = snapshot.fetch("scope", {})["window_id"]
-    [label("SCOPE", window ? "Ghostty window #{window}" : "all Ghostty windows"),
-     label("LAYOUT", layout_summary(snapshot)),
-     label("SESSIONS", session_summary(panes(snapshot), true)),
-     label("SCROLLBACK", scrollback_summary(snapshot)),
-     label("SIZE", "#{bytes(disk_size(snapshot["path"]))} on disk")]
+    [
+      label("SCOPE", window ? "Ghostty window #{window}" : "all Ghostty windows"),
+      label("LAYOUT", layout_summary(snapshot)),
+      label("SESSIONS", session_summary(panes(snapshot), include_empty: true)),
+      label("SCROLLBACK", scrollback_summary(snapshot)),
+      label("SIZE", "#{bytes(disk_size(snapshot["path"]))} on disk")
+    ]
   end
 
   def saved_line(snapshot)
@@ -86,14 +97,18 @@ class Rz
     snapshot.fetch("warnings", []).map { |text| label("WARNING", text) }
   end
 
-  def preview(snapshot, keep)
-    lines = [label("STATUS", "Dry run - Ghostty will not be changed"),
-             label("SNAPSHOT", snapshot["id"]), saved_line(snapshot),
-             label("LAYOUT", layout_summary(snapshot)),
-             label("WINDOWS", keep ? "Existing Ghostty windows will remain open" :
-               "Existing Ghostty windows will close after restore")]
+  def preview(snapshot, keep_existing:)
+    windows = keep_existing ? "Existing Ghostty windows will remain open" : "Existing Ghostty windows will close after restore"
+    lines = [
+      label("STATUS", "Dry run - Ghostty will not be changed"),
+      label("SNAPSHOT", snapshot["id"]),
+      saved_line(snapshot),
+      label("LAYOUT", layout_summary(snapshot)),
+      label("WINDOWS", windows)
+    ]
+    terminals = panes(snapshot)
     FIELDS.each do |agent, key|
-      ids = panes(snapshot).map { |pane| pane[key] }.compact
+      ids = terminals.map { |pane| pane[key] }.compact
       unit = agent == "amp" ? "thread" : "session"
       lines << label(agent.upcase, ids.empty? ? "none" : count(ids.size, unit))
       ids.each { |id| lines << label("", id) }
@@ -111,37 +126,54 @@ class Rz
 
   def details(snapshot, number)
     validate_snapshot(snapshot)
-    lines = [label("NUMBER", format("%02d", number)), label("SNAPSHOT", snapshot["id"]), saved_line(snapshot)]
+    lines = [
+      label("NUMBER", format("%02d", number)),
+      label("SNAPSHOT", snapshot["id"]),
+      saved_line(snapshot)
+    ]
     lines.concat(summary(snapshot))
-    lines << label("SAVED BY", "rz #{snapshot["rz_version"]}") unless snapshot["rz_version"].to_s.empty?
+    version = snapshot["rz_version"].to_s
+    lines << label("SAVED BY", "rz #{version}") unless version.empty?
     snapshot["windows"].each do |window|
       lines << ""
-      text = "#{window["index"]}  #{title(window)}"
-      size = window["size"]
-      position = window["position"]
-      text += "  |  #{size["width"]}x#{size["height"]}" if size
-      text += " at #{position["x"]},#{position["y"]}" if position
-      lines << label("WINDOW", text)
-      window.fetch("tabs", []).each do |tab|
-        prefix = "#{window["index"]}.#{tab["index"]}"
-        terminals = tab.fetch("terminals", [])
-        text = "#{prefix}  #{title(tab)}  |  #{count(terminals.size, "pane")}#{layout_suffix(tab)}"
-        text += "  |  selected" if tab["selected"]
-        lines << label("TAB", text)
-        terminals.each do |pane|
-          attrs = []
-          attrs << "focused" if pane["focused"]
-          attrs << "scrollback" if pane["scrollback_file"]
-          text = "#{prefix}.#{pane["index"]}  #{title(pane)}"
-          text += "  |  #{attrs.join(", ")}" unless attrs.empty?
-          lines << label("TERM", text)
-          lines << label("CWD", pane["working_directory"]) unless pane["working_directory"].to_s.empty?
-          frame = pane["frame"]
-          lines << label("BOUNDS", "#{frame["width"]}x#{frame["height"]} at #{frame["x"]},#{frame["y"]}") if frame
-          FIELDS.each { |agent, key| lines << label(agent.upcase, pane[key]) if pane[key] }
-        end
-      end
+      lines << window_heading(window)
+      window.fetch("tabs", []).each { |tab| append_tab_details(lines, window["index"], tab) }
     end
     box("WORKSPACE DETAILS", lines + warnings(snapshot) + ["", label("LOCATION", snapshot["path"])])
+  end
+
+  def window_heading(window)
+    text = "#{window["index"]}  #{title(window)}"
+    size = window["size"]
+    position = window["position"]
+    text += "  |  #{size["width"]}x#{size["height"]}" if size
+    text += " at #{position["x"]},#{position["y"]}" if position
+    label("WINDOW", text)
+  end
+
+  def append_tab_details(lines, window_index, tab)
+    prefix = "#{window_index}.#{tab["index"]}"
+    terminals = tab.fetch("terminals", [])
+    text = "#{prefix}  #{title(tab)}  |  #{count(terminals.size, "pane")}#{layout_suffix(tab)}"
+    text += "  |  selected" if tab["selected"]
+    lines << label("TAB", text)
+    terminals.each { |pane| append_pane_details(lines, prefix, pane) }
+  end
+
+  def append_pane_details(lines, prefix, pane)
+    attributes = []
+    attributes << "focused" if pane["focused"]
+    attributes << "scrollback" if pane["scrollback_file"]
+    text = "#{prefix}.#{pane["index"]}  #{title(pane)}"
+    text += "  |  #{attributes.join(", ")}" unless attributes.empty?
+    lines << label("TERM", text)
+
+    directory = pane["working_directory"].to_s
+    lines << label("CWD", directory) unless directory.empty?
+    frame = pane["frame"]
+    if frame
+      lines << label("BOUNDS", "#{frame["width"]}x#{frame["height"]} at #{frame["x"]},#{frame["y"]}")
+    end
+    FIELDS.each { |agent, key| lines << label(agent.upcase, pane[key]) if pane[key] }
   end
 end

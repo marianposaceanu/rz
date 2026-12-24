@@ -4,7 +4,7 @@ class Rz
     validate_snapshot(snapshot)
     return preview(snapshot, keep_existing) if dry_run
 
-    running = keep_existing ? running_sessions(terminal_ttys, nil).first : []
+    running = keep_existing ? running_sessions(terminal_ttys) : []
     plan = RestorePlan.new(snapshot["path"], @executable, @home, keep_existing, running)
     script = plan.build(snapshot)
     return puts(script) if @print_applescript

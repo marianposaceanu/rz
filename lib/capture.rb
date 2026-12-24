@@ -117,9 +117,12 @@ class Rz
     rows = capture_rows(snapshot["scrollback_captured"], window)
     ttys = rows.map { |row| row["tty"] }.grep(/\A\/dev\//).map { |tty| tty.delete_prefix("/dev/") }.uniq
     raise "No terminal TTYs available. Saving requires Ghostty 1.4 or newer." if ttys.empty?
-    sessions, discovery = running_sessions(window ? terminal_ttys : ttys, ttys)
+    discovery = []
+    all_ttys = window ? terminal_ttys : ttys
+    sessions = running_sessions(all_ttys, captured: ttys, warnings: discovery)
     compress_scrollback(rows, staging, snapshot) if snapshot["scrollback_captured"]
-    assignments, warnings = assign_sessions(rows, sessions)
+    warnings = []
+    assignments = assign_sessions(rows, sessions, warnings: warnings)
     warnings << "Some panes do not have a unique terminal TTY. Their agents cannot resume." if ttys.size != rows.size
     warnings.concat(discovery)
     if rows.any? { |row| DIMENSIONS.any? { |key| !row["window_#{key}"] } }

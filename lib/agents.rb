@@ -1,40 +1,68 @@
 class Rz
-  UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
-  AMP_THREAD = /T-#{UUID}/i
-  RESUME = /\bresume\s+(#{UUID})/i
-  ROLLOUT = /\s(\/.*rollout-[^ ]+-(#{UUID})\.jsonl)\s*$/
-  HELPERS = %w[exec e app-server mcp-server debug login logout]
+  UUID = /
+    [0-9a-f]{8}            # Find a UUID inside a command or filename.
+    (?:-[0-9a-f]{4}){3}    # Three four-digit groups.
+    -[0-9a-f]{12}          # Final group.
+  /ix.freeze
+  AMP_THREAD = /T-#{UUID}/i.freeze
+  ELAPSED_TIME = /
+    \A (?:(\d+)-)?  # Optional days at the start of ps etime.
+    (?:(\d+):)?     # Hours are absent for short-lived jobs.
+    (\d+):(\d+) \z  # Minutes and seconds must finish the field.
+  /x.freeze
+  PROCESS_ROW = /
+    ^ \s* (\d+) \s+     # PID at the start of a ps row.
+    (\S+) \s+ (\S+) \s+ # TTY and process status.
+    (.+) $              # The rest of the line is the command with arguments.
+  /x.freeze
+  CWD_RECORD = /^n(\/.*)$/.freeze
+  PI_START_TOLERANCE_SECONDS = 3
+  MISSING_TTY = "Ghostty did not report a terminal TTY. Check that Ghostty is at least 1.4.".freeze
+
+  private
 
   def terminal_ttys
     output = command("osascript", "-e", 'tell application "Ghostty" to get tty of every terminal')
     output.split(", ").map do |tty|
-      raise "Ghostty did not report a terminal TTY. Check that Ghostty is at least 1.4." unless tty.start_with?("/dev/")
+      raise MISSING_TTY unless tty.start_with?("/dev/")
       tty.delete_prefix("/dev/")
     end
   end
 
   def started_at(pid)
     elapsed = probe("ps", "-o", "etime=", "-p", pid.to_s)
-    parts = /\A(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\z/.match(elapsed)
+    parts = ELAPSED_TIME.match(elapsed)
     return unless parts
-    Time.now.to_i - (((parts[1].to_i * 24 + parts[2].to_i) * 60 + parts[3].to_i) * 60 + parts[4].to_i)
+
+    days, hours, minutes, seconds = parts.captures.map(&:to_i)
+    Time.now.to_i - (days * 86_400 + hours * 3600 + minutes * 60 + seconds)
   end
 
   def processes(ttys)
     jobs = []
-    command("ps", "-axwwo", "pid=,tty=,stat=,command=").each_line do |line|
-      fields = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.match(line)
-      next unless fields && ttys.include?(fields[2])
-      pid, tty, status, cmd = fields.captures
-      executable, subcommand = cmd.split
+    output = command("ps", "-axwwo", "pid=,tty=,stat=,command=")
+    output.each_line do |line|
+      fields = PROCESS_ROW.match(line)
+      next unless fields
+
+      pid, tty, status, command_line = fields.captures
+      next unless ttys.include?(tty)
+
+      executable, subcommand = command_line.split
       agent = File.basename(executable)
       next unless FIELDS.key?(agent)
-      next if agent == "codex" && HELPERS.include?(subcommand)
-      job = { "pid" => pid.to_i, "tty" => tty, "agent" => agent, "command" => cmd,
-              "foreground" => status.include?("+") }
+      next if agent == "codex" && CODEX_HELPERS.include?(subcommand)
+
+      job = {
+        "pid" => pid.to_i,
+        "tty" => tty,
+        "agent" => agent,
+        "command" => command_line,
+        "foreground" => status.include?("+")
+      }
       if agent != "pi"
         cwd = probe("lsof", "-nP", "-a", "-p", pid, "-d", "cwd", "-Fn")
-        job["cwd"] = cwd[/^n(\/.*)$/, 1]
+        job["cwd"] = cwd[CWD_RECORD, 1]
       end
       jobs << job
     end
@@ -42,21 +70,31 @@ class Rz
   end
 
   def tracked_pi(pid)
-    data = JSON.parse(File.read(File.join(@pi_dir, "rz-sessions", "#{pid}.json")))
+    record = File.join(@pi_dir, "rz-sessions", "#{pid}.json")
+    data = JSON.parse(File.read(record))
     start = started_at(pid)
-    return unless data["pid"] == pid && start && (data.fetch("startedAt") - start).abs <= 3
+    return if data["pid"] != pid || !start
+    return if (data.fetch("startedAt") - start).abs > PI_START_TOLERANCE_SECONDS
+
     id = data.fetch("sessionId")
     path = data.fetch("sessionFile")
-    return if id.empty? || !path.start_with?("/") || !data.fetch("cwd").start_with?("/")
-    header = JSON.parse(File.open(path, "rb") { |f| f.read(16384).lines.first })
-    return data if header["type"] == "session" && header["id"] == id
+    return if id.empty?
+    return unless path.start_with?("/")
+    return unless data.fetch("cwd").start_with?("/")
+
+    first_line = File.open(path, "rb") { |file| file.read(16_384).lines.first }
+    header = JSON.parse(first_line)
+    data if header["type"] == "session" && header["id"] == id
   rescue StandardError
     nil
   end
 
   def claude_id(pid)
-    data = JSON.parse(File.read(File.join(@home, ".claude/sessions", "#{pid}.json")))
-    return unless data["pid"] == pid && data["kind"] == "interactive" && data["entrypoint"] == "cli"
+    record = File.join(@home, ".claude/sessions", "#{pid}.json")
+    data = JSON.parse(File.read(record))
+    return if data["pid"] != pid
+    return if data["kind"] != "interactive" || data["entrypoint"] != "cli"
+
     id = data.fetch("sessionId")
     id if id.is_a?(String) && id[UUID] == id
   rescue StandardError
@@ -66,7 +104,8 @@ class Rz
   def amp_id(pid)
     ids = []
     probe("lsof", "-nP", "-p", pid.to_s, "-Fn").each_line do |line|
-      ids << line[AMP_THREAD] if line.include?("/.cache/amp/logs/threads/") && line.rstrip.end_with?(".log")
+      next unless line.include?("/.cache/amp/logs/threads/")
+      ids << line[AMP_THREAD] if line.rstrip.end_with?(".log")
     end
     ids = ids.compact.uniq
     ids.first if ids.size == 1
@@ -91,66 +130,81 @@ class Rz
     job.except("foreground", "start", "directory") if job["session_id"] && job["cwd"]
   end
 
-  def running_sessions(ttys, captured)
+  def running_sessions(ttys, captured: nil, warnings: [])
     jobs = processes(ttys)
-    # Reserve conversations across all windows and suspended jobs before filtering.
-    match_codex(jobs.select { |job| job["agent"] == "codex" })
+    # Suspended jobs and jobs in other windows still own their conversations.
+    codex_jobs = jobs.select { |job| job["agent"] == "codex" }
+    match_codex(codex_jobs)
+
     sessions = []
-    warnings = []
     missing = []
     jobs.each do |job|
       tty = job["tty"]
-      next if captured && (!job["foreground"] || !captured.include?(tty))
+      if captured
+        next unless job["foreground"]
+        next unless captured.include?(tty)
+      end
+
       session = resolve_agent(job)
       if session
         sessions << session
       elsif job["agent"] == "pi"
-        action = if File.file?(@pi_extension)
-                   "Run /reload in Pi, then save again. Ephemeral sessions cannot resume."
-                 else
-                   "Run rz --install-pi-extension, then /reload in Pi and save again."
-                 end
-        warnings << "Pi on #{tty} was not saved. #{action}"
+        warnings << missing_pi_message(tty)
       elsif job["agent"] == "codex"
         missing << tty
       end
     end
+
     missing.uniq.sort.each do |tty|
-      next if sessions.any? { |s| s["tty"] == tty && s["agent"] == "codex" }
-      warnings << "Codex on #{tty} was not saved: no active conversation could be identified. Finish startup prompts or resume a conversation, then save again."
+      next if sessions.any? { |session| session["tty"] == tty && session["agent"] == "codex" }
+
+      warnings << "Codex on #{tty} was not saved: no active conversation could be identified. " \
+                  "Finish startup prompts or resume a conversation, then save again."
     end
-    [sessions, warnings]
+    sessions
   end
 
-  def assign_sessions(rows, sessions)
-    claimed = []
-    warnings = []
+  def missing_pi_message(tty)
+    action = if File.file?(@pi_extension)
+               "Run /reload in Pi, then save again. Ephemeral sessions cannot resume."
+             else
+               "Run rz --install-pi-extension, then /reload in Pi and save again."
+             end
+    "Pi on #{tty} was not saved. #{action}"
+  end
+
+  def assign_sessions(rows, sessions, warnings:)
+    panes_by_tty = rows.group_by { |row| row["tty"] }
+    jobs_by_tty = sessions.group_by { |session| session["tty"] }
+    claimed = {}
     by_terminal = {}
+
     sessions.each do |session|
       tty = session["tty"]
       agent = session["agent"]
       id = session["session_id"]
-      matches = rows.select { |row| row["tty"] == "/dev/#{tty}" }
-      row = matches.first
-      reason = if matches.empty?
-                 "no pane with the matching TTY"
-               elsif matches.size > 1
-                 "multiple panes report the same TTY"
-               elsif sessions.count { |s| s["tty"] == tty } > 1
-                 "multiple agents share this TTY"
-               elsif agent == "codex" && !codex_directory_matches(row, session["cwd"])
-                 "the Codex conversation directory does not match the pane"
-               elsif claimed.include?([agent, id])
-                 "conversation already assigned"
-               end
+      matches = panes_by_tty.fetch("/dev/#{tty}", [])
+      key = [agent, id]
+      reason = assignment_conflict(session, matches, jobs_by_tty[tty], claimed[key])
       if reason
         unit = agent == "amp" ? "thread" : "session"
         warnings << "#{agent.capitalize} #{unit} #{id} on #{tty} was not matched: #{reason}. It will not auto-resume."
-      else
-        by_terminal[row["terminal_id"]] = session
-        claimed << [agent, id]
+        next
       end
+
+      by_terminal[matches.first["terminal_id"]] = session
+      claimed[key] = true
     end
-    [by_terminal, warnings]
+    by_terminal
+  end
+
+  def assignment_conflict(session, matches, jobs, claimed)
+    return "no pane with the matching TTY" if matches.empty?
+    return "multiple panes report the same TTY" if matches.size > 1
+    return "multiple agents share this TTY" if jobs.size > 1
+    if session["agent"] == "codex" && !codex_directory_matches?(matches.first, session["cwd"])
+      return "the Codex conversation directory does not match the pane"
+    end
+    "conversation already assigned" if claimed
   end
 end

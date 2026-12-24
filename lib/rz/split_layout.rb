@@ -13,9 +13,9 @@ class RZ::SplitLayout
     full = bounding_box(terminals)
     SPLIT_AXES.each do |direction, axis|
       start, size, across, span = axis
-      cuts = terminals.map { |pane| pane["frame"][start] + pane["frame"][size] }
-      cuts.uniq.sort.each do |cut|
-        left, right = terminals.partition { |pane| pane["frame"][start] + pane["frame"][size] <= cut }
+      edge = ->(pane) { pane["frame"].values_at(start, size).sum }
+      terminals.map(&edge).uniq.sort.each do |cut|
+        left, right = terminals.partition { |pane| edge.call(pane) <= cut }
         next if right.empty?
 
         left_bounds = bounding_box(left)
@@ -45,11 +45,11 @@ class RZ::SplitLayout
 
   def bounding_box(terminals)
     frames = terminals.map { |pane| pane["frame"] }
-    x = frames.map { |f| f["x"] }.min
-    y = frames.map { |f| f["y"] }.min
-    right = frames.map { |f| f["x"] + f["width"] }.max
-    bottom = frames.map { |f| f["y"] + f["height"] }.max
-    { "x" => x, "y" => y, "width" => right - x, "height" => bottom - y }
+    left = frames.map { |frame| frame["x"] }.min
+    top = frames.map { |frame| frame["y"] }.min
+    right = frames.map { |frame| frame.values_at("x", "width").sum }.max
+    bottom = frames.map { |frame| frame.values_at("y", "height").sum }.max
+    { "x" => left, "y" => top, "width" => right - left, "height" => bottom - top }
   end
 
   def usable_frame?(pane)

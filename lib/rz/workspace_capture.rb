@@ -40,7 +40,8 @@ class RZ::WorkspaceCapture
 
     warnings = []
     sessions_by_pane = @sessions.match_panes(rows, sessions, warnings: warnings)
-    if ttys.size != rows.size
+    pane_count = rows.size
+    if ttys.size != pane_count
       warnings << "Some panes do not have a unique terminal TTY. Their agents cannot resume."
     end
     warnings.concat(discovery_warnings)
@@ -52,7 +53,7 @@ class RZ::WorkspaceCapture
     snapshot["windows"] = windows.values.map { |group| build_window(group, sessions_by_pane, warnings) }
     snapshot["warnings"] = warnings
     snapshot["tabs_count"] = snapshot["windows"].sum { |item| item["tabs"].size }
-    snapshot["terminals_count"] = rows.size
+    snapshot["terminals_count"] = pane_count
     record_sessions!(snapshot, window ? sessions_by_pane.values : sessions)
   end
 
@@ -61,7 +62,8 @@ class RZ::WorkspaceCapture
     rows.each do |row|
       source = row["scrollback_path"]
       next unless File.file?(source)
-      next if File.size(source).zero?
+      size = File.size(source)
+      next if size.zero?
 
       file = format("scrollback/window-%02d-tab-%02d-terminal-%02d.txt.lz4",
                     row["window_index"], row["tab_index"], row["terminal_index"])
@@ -69,7 +71,7 @@ class RZ::WorkspaceCapture
       result = RZ::Native.rz_compress(source, destination)
       raise "failed to compress scrollback" unless result.zero?
 
-      total += File.size(source)
+      total += size
       stored += File.size(destination)
       row["scrollback_file"] = file
     end
@@ -81,35 +83,35 @@ class RZ::WorkspaceCapture
     { "index" => row["#{prefix}_index"], "id" => row["#{prefix}_id"], "name" => row["#{prefix}_name"] }
   end
 
+  def geometry(row, prefix, dimensions)
+    bounds = dimensions.to_h { |key| [key, row["#{prefix}_#{key}"]] }
+    bounds if bounds.values.all?
+  end
+
   def build_pane(row, session)
     pane = surface_attributes(row, "terminal")
     pane["focused"] = row["terminal_focused"]
     pane["working_directory"] = row["working_directory"]
-    pane["scrollback_file"] = row["scrollback_file"] if row["scrollback_file"]
+    pane["scrollback_file"] = row["scrollback_file"]
+    pane["frame"] = geometry(row, "pane", DIMENSIONS)
     if session
       agent = session["agent"]
-      pane["working_directory"] = session["cwd"] if agent == "pi" || row["working_directory"].empty?
+      pi = agent == "pi"
+      pane["working_directory"] = session["cwd"] if pi || pane["working_directory"].empty?
       pane[RZ::SESSION_FIELDS.fetch(agent)] = session["session_id"]
-      pane["pi_session_file"] = session["session_file"] if agent == "pi"
+      pane["pi_session_file"] = session["session_file"] if pi
     end
-    if DIMENSIONS.all? { |key| row["pane_#{key}"] }
-      pane["frame"] = DIMENSIONS.to_h { |key| [key, row["pane_#{key}"]] }
-    end
-    pane
+    pane.compact
   end
 
   def build_window(rows, sessions_by_pane, warnings)
     first = rows.first
     window = surface_attributes(first, "window")
-    if first["window_x"] && first["window_y"]
-      window["position"] = { "x" => first["window_x"], "y" => first["window_y"] }
-    end
-    if first["window_width"] && first["window_height"]
-      window["size"] = { "width" => first["window_width"], "height" => first["window_height"] }
-    end
+    window["position"] = geometry(first, "window", %w[x y])
+    window["size"] = geometry(first, "window", %w[width height])
     tabs = rows.group_by { |row| row["tab_index"] }
     window["tabs"] = tabs.values.map { |group| build_tab(group, sessions_by_pane, warnings) }
-    window
+    window.compact
   end
 
   def build_tab(rows, sessions_by_pane, warnings)
@@ -117,19 +119,17 @@ class RZ::WorkspaceCapture
     tab = surface_attributes(first, "tab")
     tab["selected"] = first["tab_selected"]
     tab["terminals"] = rows.map { |row| build_pane(row, sessions_by_pane[row["terminal_id"]]) }
-    layout = @layout.infer(tab["terminals"])
-    if layout
-      tab["layout"] = layout
-    else
+    tab["layout"] = @layout.infer(tab["terminals"])
+    if tab["layout"].nil?
       number = "#{first["window_index"]}.#{tab["index"]}"
       warnings << "Split layout for tab #{number} was unavailable; unzoom panes and grant " \
                   "Accessibility permission before saving. It will restore as right-hand splits."
     end
-    tab
+    tab.compact
   end
 
   def captured_ttys(rows)
-    devices = rows.map { |row| row["tty"] }.select { |tty| tty.start_with?("/dev/") }
+    devices = rows.map { |row| row["tty"] }.grep(%r{\A/dev/})
     raise "No terminal TTYs available. Saving requires Ghostty 1.4 or newer." if devices.empty?
 
     devices.map { |tty| tty.delete_prefix("/dev/") }.uniq

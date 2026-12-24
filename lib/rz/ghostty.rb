@@ -61,11 +61,7 @@ class RZ::Ghostty
     values = line.split("\t", -1)
     raise "malformed Ghostty capture row" unless values.size.between?(15, HEADER.size)
 
-    row = {}
-    HEADER.each_with_index do |key, index|
-      row[key] = parse_field(key, values[index].to_s)
-    end
-    row
+    HEADER.zip(values).to_h { |key, value| [key, parse_field(key, value.to_s)] }
   end
 
   def parse_field(key, value)

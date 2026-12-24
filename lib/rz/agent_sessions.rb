@@ -12,32 +12,33 @@ class RZ::AgentSessions
     @pi_tracker.install
   end
 
-  def discover(ttys, captured: nil, warnings: [])
+  def discover(ttys, captured_ttys: nil, warnings: [])
     jobs = @processes.agents_on(ttys)
-    # Suspended jobs and jobs in other windows still own their conversations.
-    codex_jobs = jobs.select { |job| job["agent"] == "codex" }
-    @codex.assign!(codex_jobs)
+    all_codex_jobs = jobs.select { |job| job["agent"] == "codex" }
+    @codex.assign!(all_codex_jobs)
+
+    if captured_ttys
+      jobs = jobs.select { |job| job["foreground"] && captured_ttys.include?(job["tty"]) }
+    end
 
     sessions = []
-    missing = []
+    missing_codex_ttys = []
     jobs.each do |job|
-      tty = job["tty"]
-      if captured
-        next unless job["foreground"]
-        next unless captured.include?(tty)
-      end
-
       session = session_for(job)
       if session
         sessions << session
-      elsif job["agent"] == "pi"
-        warnings << @pi_tracker.missing_session_message(tty)
-      elsif job["agent"] == "codex"
-        missing << tty
+        next
+      end
+
+      case job["agent"]
+      when "pi"
+        warnings << @pi_tracker.missing_session_message(job["tty"])
+      when "codex"
+        missing_codex_ttys << job["tty"]
       end
     end
 
-    missing.uniq.sort.each do |tty|
+    missing_codex_ttys.uniq.sort.each do |tty|
       next if sessions.any? { |session| session["tty"] == tty && session["agent"] == "codex" }
 
       warnings << "Codex on #{tty} was not saved: no active conversation could be identified. " \

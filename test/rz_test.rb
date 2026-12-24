@@ -283,6 +283,23 @@ class RZTest < Minitest::Test
     assert_includes snapshot["warnings"].join, "already assigned"
   end
 
+  def test_missing_session_warnings_are_specific_to_the_agent_and_terminal
+    write("jobs", <<~PS)
+      10 ttys1 S+ pi
+      11 ttys2 S+ codex
+      12 ttys2 S+ codex
+      13 ttys3 S+ codex
+      14 ttys3 S+ codex resume #{IDS[0]}
+    PS
+    capture(row(1), row(2), row(3))
+    snapshot = save
+    assert_equal [nil, nil, IDS[0]], codex_ids(snapshot)
+    warnings = snapshot["warnings"].grep(/\A(?:Pi|Codex) on /)
+    assert_equal 2, warnings.size
+    assert_includes warnings.first, "Pi on ttys1"
+    assert_includes warnings.last, "Codex on ttys2"
+  end
+
   def test_stale_daemon_lock_cannot_claim_a_new_codex_process
     write("jobs", "10 ttys1 S+ codex")
     lock = write(".codex/thread-writer-locks/#{IDS[0]}.lock", "")

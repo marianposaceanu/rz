@@ -35,7 +35,7 @@ class RZ::WorkspaceCapture
     ttys = captured_ttys(rows)
     discovery_warnings = []
     all_ttys = window ? @ghostty.terminal_ttys : ttys
-    sessions = @sessions.discover(all_ttys, captured: ttys, warnings: discovery_warnings)
+    sessions = @sessions.discover(all_ttys, captured_ttys: ttys, warnings: discovery_warnings)
     compress_scrollback!(rows, staging, snapshot) if scrollback
 
     warnings = []

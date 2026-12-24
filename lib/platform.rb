@@ -14,7 +14,7 @@ module Platform
 end
 
 class Rz
-  VERSION = "0.7.0".freeze
+  VERSION = "1.0.0".freeze
   CAPTURE = File.read(File.expand_path("../libexec/snapshot-capture.applescript", __dir__)).freeze
   GEOMETRY = File.read(File.expand_path("../libexec/split-geometry.applescript", __dir__)).freeze
   PI_EXTENSION = File.read(File.expand_path("../libexec/pi-session-tracker.ts", __dir__)).freeze

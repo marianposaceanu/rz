@@ -57,7 +57,7 @@ class RzTest < Minitest::Test
     assert_equal cli("--help"), cli
     assert_includes cli, "rz --session work --dry-run"
     refute_includes cli, "--ui"
-    assert_match(/\Arz \d+\.\d+\.\d+\n\z/, cli("-V"))
+    assert_equal "rz 1.0.0\n", cli("-V")
     refute File.exist?(File.join(@root, "snapshots"))
   end
 
@@ -136,6 +136,8 @@ class RzTest < Minitest::Test
   def test_nested_splits_focus_and_quoting
     capture(row(3, frame: [401, 301, 400, 299]), row(1, cwd: "/tmp/a'b"), row(2, frame: [401, 0, 400, 300]))
     snapshot = save("--current-window", "--no-scrollback")
+    assert_equal "1.0.0", snapshot["rz_version"]
+    assert_equal 1, snapshot["version"]
     assert_equal "--no-scrollback --window-id w1", File.read(File.join(@root, "arguments")).strip
     assert_equal '"東京"', first_tab(snapshot)["name"]
     assert_empty snapshot["warnings"]

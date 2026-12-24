@@ -28,7 +28,7 @@ Saving snapshots and using `--keep-existing` require **Ghostty 1.4 or later**.
    panes, resize windows and confirm Ghostty's "Close Window?" prompt.
 
 To upgrade, run `brew update` followed by `brew upgrade rz`.
-Version 0.7 removed the interactive manager and the `--ui` flag.
+`rz` 1.0 keeps the same commands and snapshot format as 0.7.
 
 ## Save and restore
 

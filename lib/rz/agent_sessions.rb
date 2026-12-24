@@ -8,22 +8,21 @@ class RZ::AgentSessions
     @codex = RZ::CodexThreads.new(home, processes: @processes)
   end
 
-  def install_pi_tracker
-    @pi_tracker.install
-  end
+  def install_pi_tracker = @pi_tracker.install
 
   def discover(ttys, captured_ttys: nil, warnings: [])
-    jobs = @processes.agents_on(ttys)
-    all_codex_jobs = jobs.select { |job| job["agent"] == "codex" }
-    @codex.assign!(all_codex_jobs)
-
-    if captured_ttys
-      jobs = jobs.select { |job| job["foreground"] && captured_ttys.include?(job["tty"]) }
-    end
+    all_jobs = @processes.agents_on(ttys)
+    @codex.assign!(all_jobs)
 
     sessions = []
     missing_codex_ttys = []
-    jobs.each do |job|
+    all_jobs.each do |job|
+      tty = job["tty"]
+      if captured_ttys
+        next unless job["foreground"]
+        next unless captured_ttys.include?(tty)
+      end
+
       session = session_for(job)
       if session
         sessions << session
@@ -32,9 +31,9 @@ class RZ::AgentSessions
 
       case job["agent"]
       when "pi"
-        warnings << @pi_tracker.missing_session_message(job["tty"])
+        warnings << @pi_tracker.missing_session_message(tty)
       when "codex"
-        missing_codex_ttys << job["tty"]
+        missing_codex_ttys << tty
       end
     end
 
@@ -54,12 +53,11 @@ class RZ::AgentSessions
     by_terminal = {}
 
     sessions.each do |session|
-      tty = session["tty"]
-      agent = session["agent"]
-      id = session["session_id"]
+      tty, agent, id = session.values_at("tty", "agent", "session_id")
       matches = panes_by_tty.fetch("/dev/#{tty}", [])
       key = [agent, id]
-      reason = assignment_conflict(session, matches, jobs_by_tty[tty], claimed[key])
+      reason = assignment_conflict(session, matches, jobs_by_tty[tty])
+      reason ||= "conversation already assigned" if claimed[key]
       if reason
         unit = agent == "amp" ? "thread" : "session"
         warnings << "#{agent.capitalize} #{unit} #{id} on #{tty} was not matched: #{reason}. It will not auto-resume."
@@ -87,13 +85,11 @@ class RZ::AgentSessions
   end
 
   def amp_thread_id(pid)
-    ids = []
-    RZ::Shell.probe("lsof", "-nP", "-p", pid.to_s, "-Fn").each_line do |line|
-      next unless line.include?("/.cache/amp/logs/threads/")
-
-      ids << line[AMP_THREAD] if line.rstrip.end_with?(".log")
+    files = RZ::Shell.probe("lsof", "-nP", "-p", pid.to_s, "-Fn")
+    ids = files.lines.filter_map do |line|
+      line[AMP_THREAD] if line.include?("/.cache/amp/logs/threads/") && line.rstrip.end_with?(".log")
     end
-    ids = ids.compact.uniq
+    ids.uniq!
     ids.first if ids.size == 1
   end
 
@@ -117,14 +113,13 @@ class RZ::AgentSessions
     job.except("foreground", "start", "directory") if job["session_id"] && job["cwd"]
   end
 
-  def assignment_conflict(session, matches, jobs, claimed)
+  def assignment_conflict(session, matches, jobs)
     return "no pane with the matching TTY" if matches.empty?
     return "multiple panes report the same TTY" if matches.size > 1
     return "multiple agents share this TTY" if jobs.size > 1
-    if session["agent"] == "codex" && !@codex.directory_matches?(matches.first, session["cwd"])
-      return "the Codex conversation directory does not match the pane"
-    end
 
-    "conversation already assigned" if claimed
+    if session["agent"] == "codex" && !@codex.directory_matches?(matches.first, session["cwd"])
+      "the Codex conversation directory does not match the pane"
+    end
   end
 end

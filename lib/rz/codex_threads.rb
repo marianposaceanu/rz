@@ -16,19 +16,23 @@ class RZ::CodexThreads
     reserved = []
     pending = []
     jobs.each do |job|
+      next unless job["agent"] == "codex"
+
       id = job["command"][RESUME, 1]
       if id
         reserved << id.downcase
         job["session_id"] = id
       elsif job["cwd"]
-        job["directory"] = working_directory(job)
-        job["start"] = @processes.started_at(job["pid"])
-        pending << job if job["start"]
+        start = @processes.started_at(job["pid"])
+        next unless start
+
+        job.merge!("start" => start, "directory" => working_directory(job))
+        pending << job
       end
     end
     return if pending.empty?
 
-    pending = pending.sort_by { |job| [job["start"], job["pid"]] }
+    pending.sort_by! { |job| job.values_at("start", "pid") }
     threads = available_threads(pending.first["start"], reserved)
     pending.each { |job| match_startup(job, threads) }
 
@@ -38,12 +42,13 @@ class RZ::CodexThreads
   end
 
   def directory_matches?(row, cwd)
-    return true if row["working_directory"] == cwd
+    pane_directory = row["working_directory"]
+    return true if pane_directory == cwd
 
     name = File.basename(cwd)
     title = row["terminal_name"].strip
     return true if title == name
-    return false unless row["working_directory"].empty?
+    return false unless pane_directory.empty?
     return true if title.end_with?("| #{name}")
     return true if title.match?(TITLE_SPINNER) && title.end_with?(" #{name}")
 
@@ -52,13 +57,13 @@ class RZ::CodexThreads
   end
 
   def open_rollout_id(pid)
-    files = []
-    RZ::Shell.probe("lsof", "-nP", "-p", pid.to_s).each_line do |line|
+    open_files = RZ::Shell.probe("lsof", "-nP", "-p", pid.to_s)
+    files = open_files.lines.filter_map do |line|
       match = ROLLOUT.match(line)
       next unless match
 
       path, id = match.captures
-      files << [File.mtime(path), id] if File.file?(path)
+      [File.mtime(path), id] if File.file?(path)
     end
     files.max_by(&:first)&.last
   end
@@ -108,10 +113,12 @@ class RZ::CodexThreads
     data = RZ::Shell.probe("/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 1500", database, query)
     return [] if data.empty?
 
-    threads = JSON.parse(data).select do |thread|
-      !reserved.include?(thread["id"].downcase) && interactive_thread?(thread)
+    threads = JSON.parse(data).filter_map do |thread|
+      id = thread["id"]
+      next if reserved.include?(id.downcase)
+
+      thread.merge("lock" => locks[id]) if interactive_thread?(thread)
     end
-    threads.each { |thread| thread["lock"] = locks[thread["id"]] }
     threads.sort_by { |thread| [thread["lock"] ? 0 : 1, -thread["updated_at"].to_i] }
   end
 
@@ -132,11 +139,12 @@ class RZ::CodexThreads
   end
 
   def working_directory(job)
-    directory = job["command"][DIRECTORY_OPTION, 1]
-    return job["cwd"] unless directory
+    command, cwd = job.values_at("command", "cwd")
+    directory = command[DIRECTORY_OPTION, 1]
+    return cwd unless directory
 
     directory = directory[1...-1] if directory.start_with?('"', "'")
-    File.expand_path(directory, job["cwd"])
+    File.expand_path(directory, cwd)
   end
 
   def match_startup(job, threads)

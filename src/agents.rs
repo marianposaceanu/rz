@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
@@ -42,12 +43,73 @@ static CODEX_ROLLOUT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid Codex rollout regex")
 });
 
-#[derive(Debug, Clone)]
-struct Process {
+struct Process<'a> {
+    agent: Agent,
     pid: u32,
-    tty: String,
+    tty: &'a str,
     foreground: bool,
-    command: String,
+    command: &'a str,
+    cwd: OnceCell<Option<PathBuf>>,
+}
+
+impl Process<'_> {
+    // Thread matching and snapshot capture need the same lsof result.
+    fn cwd(&self) -> Option<&Path> {
+        self.cwd.get_or_init(|| process_cwd(self.pid)).as_deref()
+    }
+
+    fn resume_id(&self) -> Option<&str> {
+        let (_, [id]) = CODEX_RESUME_PATTERN.captures(self.command)?.extract();
+        Some(id)
+    }
+
+    fn session(&self, home: &Path, threads: &mut HashMap<u32, CodexMatch>) -> Option<AgentSession> {
+        let pid = self.pid;
+        let (cwd, session_id, session_file) = match self.agent {
+            Agent::Pi => {
+                let tracked =
+                    pi::session_for_process(&pi::config_dir(home), pid, process_started_at(pid)?)?;
+                (tracked.cwd, tracked.session_id, Some(tracked.session_file))
+            }
+            Agent::Codex => {
+                let cwd = self.cwd()?;
+                if let Some(thread) = threads.remove(&pid) {
+                    (
+                        thread.directory.unwrap_or_else(|| cwd.to_owned()),
+                        thread.id,
+                        None,
+                    )
+                } else {
+                    let id = self
+                        .resume_id()
+                        .map(str::to_owned)
+                        .or_else(|| newest_open_codex_session(pid))?;
+                    (cwd.to_owned(), id, None)
+                }
+            }
+            Agent::Amp => {
+                let id = AMP_THREAD_PATTERN
+                    .find(self.command)
+                    .map(|id| id.as_str().to_owned())
+                    .or_else(|| open_amp_thread(pid))?;
+                (self.cwd()?.to_owned(), id, None)
+            }
+            Agent::Claude => (
+                self.cwd()?.to_owned(),
+                claude_session_for_process(home, pid)?,
+                None,
+            ),
+        };
+        Some(AgentSession {
+            agent: self.agent,
+            pid,
+            tty: self.tty.into(),
+            cwd,
+            session_id,
+            command: self.command.into(),
+            session_file,
+        })
+    }
 }
 
 const CODEX_START_TOLERANCE_SECONDS: i64 = 10;
@@ -58,180 +120,90 @@ pub fn running_sessions(
     capture_ttys: Option<&HashSet<String>>,
 ) -> Result<(Vec<AgentSession>, Vec<String>)> {
     let output = command::run("ps", &["-axwwo", "pid=,tty=,stat=,command="])?;
-    let mut processes = parse_processes(&output, ttys);
-    let codex_threads = codex_assignments(home, &processes, process_cwd);
-    // Reserve threads across windows and suspended jobs. An additive restore
-    // must avoid duplicates even when the existing agent is in the background.
-    if capture_ttys.is_some() {
-        processes.retain(|process| process.foreground);
-    }
-    let mut pi_sessions = HashMap::new();
-    let mut warnings = Vec::new();
-    let agent_dir = pi::config_dir(home);
-    for process in processes
-        .iter()
-        .filter(|process| executable_named(&process.command, "pi"))
-    {
-        match process_started_at(process.pid)
-            .and_then(|started_at| pi::session_for_process(&agent_dir, process.pid, started_at))
-        {
-            Some(session) => {
-                pi_sessions.insert(process.pid, session);
-            }
-            None if capture_ttys.is_none_or(|ttys| ttys.contains(&process.tty)) => {
-                let action = if agent_dir.join("extensions/rz-session-tracker.ts").is_file() {
-                    "Run /reload in Pi, then save again. Ephemeral sessions cannot resume."
-                } else {
-                    "Run rz --install-pi-extension, then /reload in Pi and save again."
-                };
-                warnings.push(format!("Pi on {} was not saved. {action}", process.tty));
-            }
-            None => {}
-        }
-    }
-    let mut sessions = discover_sessions(
-        &processes,
-        |pid| {
-            pi_sessions
-                .get(&pid)
-                .map(|session| session.cwd.clone())
-                .or_else(|| process_cwd(pid))
-        },
-        |pid, agent, command, _| match agent {
-            Agent::Codex => CODEX_RESUME_PATTERN
-                .captures(command)
-                .and_then(|captures| captures.get(1))
-                .map(|id| id.as_str().to_owned())
-                .or_else(|| codex_threads.get(&pid).map(|thread| thread.id.clone()))
-                .or_else(|| newest_open_codex_session(pid)),
-            Agent::Amp => AMP_THREAD_PATTERN
-                .find(command)
-                .map(|id| id.as_str().to_owned())
-                .or_else(|| open_amp_thread(pid)),
-            Agent::Claude => claude_session_for_process(home, pid),
-            Agent::Pi => pi_sessions
-                .get(&pid)
-                .map(|session| session.session_id.clone()),
-        },
-    );
-    // A thread resumed from another directory is attached by that directory's name in the terminal
-    // title, not by the shell's directory, so the session carries the thread's directory.
-    for session in &mut sessions {
-        if let Some(directory) = codex_threads
-            .get(&session.pid)
-            .and_then(|thread| thread.directory.clone())
-        {
-            session.cwd = directory;
-        }
-        if let Some(tracked) = pi_sessions.get(&session.pid) {
-            session.session_file = Some(tracked.session_file.clone());
-        }
-    }
-    warnings.extend(missing_codex_warnings(&processes, &sessions, capture_ttys));
-    Ok((sessions, warnings))
+    let processes = parse_processes(&output, ttys);
+    // Reserve threads across windows and suspended jobs before restricting
+    // captures to foreground agents. Additive restores check every job.
+    let mut threads = codex_assignments(home, &processes);
+    Ok(discover_sessions(home, processes, capture_ttys, |p| {
+        p.session(home, &mut threads)
+    }))
 }
 
-fn missing_codex_warnings(
-    processes: &[Process],
-    sessions: &[AgentSession],
+fn discover_sessions<'a>(
+    home: &Path,
+    processes: Vec<Process<'a>>,
     capture_ttys: Option<&HashSet<String>>,
-) -> Vec<String> {
-    let saved_ttys = sessions
-        .iter()
-        .filter(|session| session.agent == Agent::Codex)
-        .map(|session| session.tty.as_str())
-        .collect::<HashSet<_>>();
-    processes.iter()
-        .filter(|process| codex_process(&process.command))
-        .filter(|process| !saved_ttys.contains(process.tty.as_str()))
-        .filter(|process| capture_ttys.is_none_or(|ttys| ttys.contains(&process.tty)))
-        .map(|process| process.tty.as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|tty| {
-            format!(
-                "Codex on {tty} was not saved: no active conversation could be identified. Finish startup prompts or resume a conversation, then save again."
-            )
-        })
-        .collect()
-}
-
-fn discover_sessions(
-    processes: &[Process],
-    mut cwd_for_pid: impl FnMut(u32) -> Option<PathBuf>,
-    mut id_for_process: impl FnMut(u32, Agent, &str, &Path) -> Option<String>,
-) -> Vec<AgentSession> {
-    processes
-        .iter()
-        .filter_map(|process| {
-            let agent = if codex_process(&process.command) {
-                Agent::Codex
-            } else if amp_process(&process.command) {
-                Agent::Amp
-            } else if claude_process(&process.command) {
-                Agent::Claude
-            } else if executable_named(&process.command, "pi") {
-                Agent::Pi
+    mut resolve: impl FnMut(&Process<'a>) -> Option<AgentSession>,
+) -> (Vec<AgentSession>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut missing = BTreeSet::new();
+    let mut sessions = Vec::new();
+    for process in processes {
+        let tty = process.tty;
+        if capture_ttys.is_some_and(|scope| !process.foreground || !scope.contains(tty)) {
+            continue;
+        }
+        if let Some(session) = resolve(&process) {
+            sessions.push(session);
+        } else if process.agent == Agent::Pi {
+            let action = if pi::config_dir(home)
+                .join("extensions/rz-session-tracker.ts")
+                .is_file()
+            {
+                "Run /reload in Pi, then save again. Ephemeral sessions cannot resume."
             } else {
-                return None;
+                "Run rz --install-pi-extension, then /reload in Pi and save again."
             };
-            let cwd = cwd_for_pid(process.pid)?;
-            let session_id = id_for_process(process.pid, agent, &process.command, &cwd)?;
-            Some(AgentSession {
-                agent,
-                pid: process.pid,
-                tty: process.tty.clone(),
-                cwd,
-                session_id,
-                command: process.command.clone(),
-                session_file: None,
-            })
-        })
-        .collect()
+            warnings.push(format!("Pi on {tty} was not saved. {action}"));
+        } else if process.agent == Agent::Codex {
+            missing.insert(tty);
+        }
+    }
+    for session in &sessions {
+        if session.agent == Agent::Codex {
+            missing.remove(session.tty.as_str());
+        }
+    }
+    warnings.extend(missing.into_iter().map(|tty| format!(
+        "Codex on {tty} was not saved: no active conversation could be identified. Finish startup prompts or resume a conversation, then save again."
+    )));
+    (sessions, warnings)
 }
 
-// Keep processes on Ghostty TTYs, including agent children of login wrappers.
-// A terminal's reported PID can be the process group leader instead of the agent.
-fn parse_processes(output: &str, ttys: &HashSet<String>) -> Vec<Process> {
+// Ghostty can report a login wrapper as the process group leader. Identify
+// agent children by their executable and the TTY they share with the pane.
+fn parse_processes<'a>(output: &'a str, ttys: &HashSet<String>) -> Vec<Process<'a>> {
     output
         .lines()
         .filter_map(|line| {
-            let fields = PROCESS_PATTERN.captures(line)?;
-            if !ttys.contains(&fields[2]) {
+            let (_, [pid, tty, stat, command]) = PROCESS_PATTERN.captures(line)?.extract();
+            if !ttys.contains(tty) {
                 return None;
             }
             Some(Process {
-                pid: fields[1].parse().ok()?,
-                tty: fields[2].to_owned(),
-                foreground: fields[3].contains('+'),
-                command: fields[4].to_owned(),
+                agent: command_agent(command)?,
+                pid: pid.parse().ok()?,
+                tty,
+                foreground: stat.contains('+'),
+                command,
+                cwd: OnceCell::new(),
             })
         })
         .collect()
 }
 
-fn codex_process(command: &str) -> bool {
-    executable_named(command, "codex")
-        && !matches!(
-            command.split_whitespace().nth(1),
-            Some("exec" | "e" | "app-server" | "mcp-server" | "debug" | "login" | "logout")
-        )
-}
-
-fn amp_process(command: &str) -> bool {
-    executable_named(command, "amp")
-}
-
-fn claude_process(command: &str) -> bool {
-    executable_named(command, "claude")
-}
-
-fn executable_named(command: &str, name: &str) -> bool {
-    command
-        .split_whitespace()
-        .next()
-        .and_then(|program| Path::new(program).file_name())
-        .is_some_and(|program| program == name)
+fn command_agent(command: &str) -> Option<Agent> {
+    let mut args = command.split_whitespace();
+    match Path::new(args.next()?).file_name()?.to_str()? {
+        "codex" => match args.next() {
+            Some("exec" | "e" | "app-server" | "mcp-server" | "debug" | "login" | "logout") => None,
+            _ => Some(Agent::Codex),
+        },
+        "amp" => Some(Agent::Amp),
+        "claude" => Some(Agent::Claude),
+        "pi" => Some(Agent::Pi),
+        _ => None,
+    }
 }
 
 fn process_cwd(pid: u32) -> Option<PathBuf> {
@@ -371,29 +343,20 @@ struct CodexProcess {
 
 /// Which thread each running Codex TUI is driving, decided for all of them at once so that two
 /// sessions in the same directory cannot claim the same thread.
-fn codex_assignments(
-    home: &Path,
-    processes: &[Process],
-    mut cwd_for_pid: impl FnMut(u32) -> Option<PathBuf>,
-) -> HashMap<u32, CodexMatch> {
-    let attached = processes
+fn codex_assignments(home: &Path, processes: &[Process<'_>]) -> HashMap<u32, CodexMatch> {
+    let mut reserved = HashSet::new();
+    let codex = processes
         .iter()
-        .filter(|process| codex_process(&process.command))
-        .collect::<Vec<_>>();
-    // A thread named on a command line belongs to that process and to nobody else.
-    let reserved = attached
-        .iter()
-        .filter_map(|process| CODEX_RESUME_PATTERN.captures(&process.command))
-        .filter_map(|captures| captures.get(1).map(|id| id.as_str().to_lowercase()))
-        .collect::<HashSet<_>>();
-    let codex = attached
-        .into_iter()
-        .filter(|process| !CODEX_RESUME_PATTERN.is_match(&process.command))
+        .filter(|process| process.agent == Agent::Codex)
         .filter_map(|process| {
-            let shell_cwd = cwd_for_pid(process.pid)?;
-            let cwd = codex_cd_argument(&process.command)
-                .map(|dir| shell_cwd.join(dir))
-                .unwrap_or(shell_cwd);
+            // Explicit resumes reserve their thread even if the process has no readable cwd.
+            if let Some(id) = process.resume_id() {
+                reserved.insert(id.to_ascii_lowercase());
+                return None;
+            }
+            let shell_cwd = process.cwd()?;
+            let cwd = codex_cd_argument(process.command)
+                .map_or_else(|| shell_cwd.to_owned(), |dir| shell_cwd.join(dir));
             Some(CodexProcess {
                 pid: process.pid,
                 cwd,
@@ -547,7 +510,7 @@ fn assign_codex_threads(
     processes: &[CodexProcess],
     threads: &[CodexThread],
 ) -> HashMap<u32, CodexMatch> {
-    let mut processes = processes.to_vec();
+    let mut processes = processes.iter().collect::<Vec<_>>();
     processes.sort_by_key(|process| (process.started_at, process.pid));
     let interactive = threads
         .iter()
@@ -581,7 +544,7 @@ fn assign_codex_threads(
     }
 
     let mut by_directory = BTreeMap::<&Path, Vec<&CodexProcess>>::new();
-    for process in processes.iter().filter(|process| !claims.has(process.pid)) {
+    for &process in processes.iter().filter(|process| !claims.has(process.pid)) {
         by_directory
             .entry(process.cwd.as_path())
             .or_default()
@@ -608,11 +571,10 @@ fn assign_codex_threads(
         }
     }
 
-    let leftovers = processes
-        .iter()
-        .filter(|process| !claims.has(process.pid))
-        .collect::<Vec<_>>();
-    for process in leftovers {
+    for process in processes {
+        if claims.has(process.pid) {
+            continue;
+        }
         let newest = interactive
             .iter()
             .filter(|thread| claims.is_free(thread) && thread.updated_since(process.started_at))
@@ -1119,18 +1081,31 @@ mod tests {
     }
 
     #[test]
+    fn single_window_capture_only_resolves_foreground_agents_in_scope() {
+        let ttys = HashSet::from(["ttys001".into(), "ttys002".into()]);
+        let scope = HashSet::from(["ttys001".into()]);
+        let ps = "100 ttys001 T codex\n101 ttys001 S+ codex\n102 ttys002 S+ claude";
+        let resolved = |scope| {
+            let mut ids = Vec::new();
+            discover_sessions(Path::new("/tmp"), parse_processes(ps, &ttys), scope, |p| {
+                ids.push(p.pid);
+                None
+            });
+            ids
+        };
+        assert_eq!(resolved(Some(&scope)), [101]);
+        assert_eq!(resolved(None), [100, 101, 102]);
+    }
+
+    #[test]
     fn distinguishes_foreground_agents_from_suspended_jobs_on_the_same_tty() {
         let processes = parse_processes(
             "100 ttys001 T codex\n200 ttys001 Ss+ /usr/bin/login\n201 ttys001 S+ codex",
             &HashSet::from(["ttys001".into()]),
         );
-        let agents: Vec<_> = processes
-            .iter()
-            .filter(|p| codex_process(&p.command))
-            .collect();
-        assert_eq!(agents.len(), 2);
-        assert!(!agents[0].foreground);
-        assert!(agents[1].foreground);
+        assert_eq!(processes.len(), 2);
+        assert!(!processes[0].foreground);
+        assert!(processes[1].foreground);
     }
 
     #[test]
@@ -1141,13 +1116,10 @@ mod tests {
                   400 ttys002 S+ pi-rpc\n\
                   500 ?? S+ pi\n\
                   600 ttys003 S+ pi";
-        let sessions = discover_sessions(
-            &parse_processes(ps, &HashSet::from(["ttys001".into(), "ttys002".into()])),
-            |_| Some("/tmp/project".into()),
-            |_, _, _, _| Some("pi-session".into()),
-        );
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].pid, 300);
+        let processes = parse_processes(ps, &HashSet::from(["ttys001".into(), "ttys002".into()]));
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].pid, 300);
+        assert_eq!(processes[0].agent, Agent::Pi);
     }
 
     #[test]
@@ -1163,32 +1135,17 @@ mod tests {
                   699 ttys018 Ss+ /usr/bin/login\n\
                   700 ttys018 S+ /opt/homebrew/lib/node_modules/@openai/codex/vendor/bin/codex\n\
                   800 ?? S+ /Users/me/.codex/packages/app-server-daemon/bin/codex app-server daemon";
-        let mut inspected = Vec::new();
-        let sessions = discover_sessions(
-            &parse_processes(
-                ps,
-                &HashSet::from(["ttys016".into(), "ttys017".into(), "ttys018".into()]),
-            ),
-            |pid| {
-                inspected.push(pid);
-                Some("/Users/me/project".into())
-            },
-            |_, agent, _, _| {
-                Some(match agent {
-                    Agent::Amp => AMP_ID.into(),
-                    Agent::Claude => CLAUDE_ID.into(),
-                    Agent::Codex => CODEX_ID.into(),
-                    Agent::Pi => "pi-session".into(),
-                })
-            },
+        let processes = parse_processes(
+            ps,
+            &HashSet::from(["ttys016".into(), "ttys017".into(), "ttys018".into()]),
         );
-        assert_eq!(inspected, vec![300, 350, 700]);
+        let agents = processes
+            .iter()
+            .map(|p| (p.pid, p.agent))
+            .collect::<Vec<_>>();
         assert_eq!(
-            sessions
-                .iter()
-                .map(|session| session.agent)
-                .collect::<Vec<_>>(),
-            vec![Agent::Amp, Agent::Claude, Agent::Codex]
+            agents,
+            [(300, Agent::Amp), (350, Agent::Claude), (700, Agent::Codex)]
         );
     }
 
@@ -1197,34 +1154,42 @@ mod tests {
         let command = format!(
             "/opt/homebrew/bin/codex -c check_for_update_on_startup=false resume {CODEX_ID}"
         );
-        assert!(codex_process(&command));
+        assert_eq!(command_agent(&command), Some(Agent::Codex));
         assert!(CODEX_RESUME_PATTERN.is_match(&command));
-        assert!(codex_process("codex"));
-        assert!(!codex_process("node /opt/homebrew/bin/codex"));
-        assert!(!codex_process("/opt/homebrew/bin/codex-code-mode-host"));
-        assert!(!codex_process("/opt/homebrew/bin/codex app-server"));
-        assert!(!codex_process("/opt/homebrew/bin/codex exec"));
+        assert_eq!(command_agent("codex"), Some(Agent::Codex));
+        assert_eq!(command_agent("node /opt/homebrew/bin/codex"), None);
+        assert_eq!(
+            command_agent("/opt/homebrew/bin/codex-code-mode-host"),
+            None
+        );
+        assert_eq!(command_agent("/opt/homebrew/bin/codex app-server"), None);
+        assert_eq!(command_agent("/opt/homebrew/bin/codex exec"), None);
     }
 
     #[test]
     fn warns_for_visible_codex_processes_when_no_session_was_found() {
-        let processes = parse_processes(
-            "100 ?? Ss /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
+        let ps = "100 ?? Ss /Applications/Ghostty.app/Contents/MacOS/ghostty\n\
              200 ttys001 S+ /bin/zsh -l\n\
              300 ttys001 S+ /opt/homebrew/bin/codex\n\
+             301 ttys001 S+ codex\n\
              400 ttys002 S+ codex\n\
+             401 ttys002 S+ codex\n\
              500 ttys003 S+ codex exec\n\
              600 ?? S+ codex app-server daemon\n\
-             700 ttys004 S+ codex",
-            &HashSet::from(["ttys001".into(), "ttys002".into(), "ttys003".into()]),
-        );
-        let sessions = [session(Agent::Codex, "ttys001", "/p", CODEX_ID)];
-        let warnings = missing_codex_warnings(&processes, &sessions, None);
+             700 ttys004 S+ codex";
+        let ttys = HashSet::from(["ttys001".into(), "ttys002".into(), "ttys003".into()]);
+        let warnings = |scope| {
+            discover_sessions(Path::new("/tmp"), parse_processes(ps, &ttys), scope, |p| {
+                (p.pid == 300).then(|| session(p.agent, p.tty, "/p", CODEX_ID))
+            })
+            .1
+        };
+        let scope = HashSet::from(["ttys001".to_owned()]);
+        assert!(warnings(Some(&scope)).is_empty());
+        let warnings = warnings(None);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("ttys002"));
         assert!(warnings[0].contains("no active conversation"));
-        let scope = HashSet::from(["ttys001".to_owned()]);
-        assert!(missing_codex_warnings(&processes, &sessions, Some(&scope)).is_empty());
     }
 
     #[test]

@@ -1,16 +1,16 @@
 class Rz
-  def restore(selector, dry, keep)
+  def restore(selector, dry_run:, keep_existing:)
     snapshot = resolve(selector)
     validate_snapshot(snapshot)
-    return preview(snapshot, keep) if dry
+    return preview(snapshot, keep_existing) if dry_run
 
-    running = keep ? running_sessions(terminal_ttys, nil).first : []
-    plan = RestorePlan.new(snapshot["path"], @executable, @home, keep, running)
+    running = keep_existing ? running_sessions(terminal_ttys, nil).first : []
+    plan = RestorePlan.new(snapshot["path"], @executable, @home, keep_existing, running)
     script = plan.build(snapshot)
-    return puts(script) if ENV["RZ_PRINT_APPLESCRIPT"] == "1"
+    return puts(script) if @print_applescript
 
     output = command("osascript", "-e", script)
-    status = keep ? "Restored into new Ghostty window(s); existing windows kept" :
+    status = keep_existing ? "Restored into new Ghostty window(s); existing windows kept" :
                     "Restored; previous Ghostty window(s) scheduled to close"
     lines = [label("SNAPSHOT", snapshot["id"]), label("LAYOUT", layout_summary(snapshot)), label("STATUS", status)]
     plan.duplicates.uniq.each { |text| lines << label("WARNING", text) }

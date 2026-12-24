@@ -84,7 +84,7 @@ class Rz
     box("SAVED WORKSPACES", lines + ["", location])
   end
 
-  def clean(seconds, dry)
+  def clean(seconds, dry_run:)
     cutoff = Time.now - seconds
     items = []
     warnings = []
@@ -99,18 +99,18 @@ class Rz
           next
         end
         path = row["path"]
-        unless dry
+        unless dry_run
           raise "unsafe snapshot path" unless File.dirname(path) == @snapshots && File.lstat(path).directory?
           FileUtils.remove_entry(path)
         end
-        items << label(dry ? "CANDIDATE" : "PURGED", "#{row["id"]}  |  #{display_time(row["saved_at"])}")
+        items << label(dry_run ? "CANDIDATE" : "PURGED", "#{row["id"]}  |  #{display_time(row["saved_at"])}")
       rescue StandardError => error
         warnings << label("WARNING", "kept #{row["id"]}: #{error.message}")
       end
     end
     lines = [label("OLDER THAN", human_duration(seconds)), label("CUTOFF", cutoff.iso8601(6)),
-             label(dry ? "TO REMOVE" : "REMOVED", "#{items.size} snapshot(s)"),
+             label(dry_run ? "TO REMOVE" : "REMOVED", "#{items.size} snapshot(s)"),
              label("KEPT", "#{kept} newer snapshot(s)"), label("LOCATION", @snapshots)]
-    box(dry ? "CLEANUP PREVIEW" : "SNAPSHOTS CLEANED", lines + items + warnings)
+    box(dry_run ? "CLEANUP PREVIEW" : "SNAPSHOTS CLEANED", lines + items + warnings)
   end
 end

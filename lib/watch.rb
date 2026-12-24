@@ -36,7 +36,7 @@ class Rz
     "#{seconds}s"
   end
 
-  def start_watch(name, seconds, all)
+  def start_watch(name, seconds, all_windows:)
     ghostty_version
     owner = Process.ppid
     marker = owner_start(owner)
@@ -47,8 +47,8 @@ class Rz
     if active_watch(previous)
       raise "this shell already owns watcher #{previous["name"].inspect}; run rz --watch-status"
     end
-    window = all ? nil : current_window_id
-    scope = all ? "all-windows" : "current-window"
+    window = all_windows ? nil : current_window_id
+    scope = all_windows ? "all-windows" : "current-window"
     token = SecureRandom.hex(16)
     log = File.join(@watchers, "shell-#{owner}.log")
     state = { "version" => 1, "token" => token, "name" => name, "interval_seconds" => seconds,
@@ -67,7 +67,7 @@ class Rz
       label("OWNER", "shell PID #{owner}; watcher stops when this shell exits"), label("LOG", log)])
   end
 
-  def watch_status(stop)
+  def watch_status(stop:)
     path = watch_path(Process.ppid)
     state = read_watch(path)
     unless active_watch(state)

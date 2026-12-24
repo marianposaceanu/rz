@@ -42,7 +42,7 @@ class Rz
   end
 
   def tracked_pi(pid)
-    data = JSON.parse(File.read(File.join(pi_dir, "rz-sessions", "#{pid}.json")))
+    data = JSON.parse(File.read(File.join(@pi_dir, "rz-sessions", "#{pid}.json")))
     start = started_at(pid)
     return unless data["pid"] == pid && start && (data.fetch("startedAt") - start).abs <= 3
     id = data.fetch("sessionId")
@@ -105,7 +105,7 @@ class Rz
       if session
         sessions << session
       elsif job["agent"] == "pi"
-        action = if File.file?(File.join(pi_dir, "extensions/rz-session-tracker.ts"))
+        action = if File.file?(@pi_extension)
                    "Run /reload in Pi, then save again. Ephemeral sessions cannot resume."
                  else
                    "Run rz --install-pi-extension, then /reload in Pi and save again."

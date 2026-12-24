@@ -17,8 +17,7 @@ class Rz
   end
 
   def capture_rows(scrollback, window)
-    directory = ENV["RZ_SCRIPT_DIR"]
-    script = directory ? File.read(File.join(directory, "snapshot-capture.applescript")) : CAPTURE
+    script = @script_dir ? File.read(File.join(@script_dir, "snapshot-capture.applescript")) : CAPTURE
     args = ["osascript", "-e", "#{script}\n#{GEOMETRY}", "--"]
     args << "--no-scrollback" unless scrollback
     args.concat(["--window-id", window]) if window
@@ -140,10 +139,9 @@ class Rz
     end
   end
 
-  def save(name, options)
+  def save(name, current_window:, window_id:, scrollback:)
     version = ghostty_version
-    window = options.key?("current-window") ? current_window_id : options["window-id"]
-    scrollback = !options.key?("no-scrollback")
+    window = current_window ? current_window_id : window_id
     timestamp = Time.now.strftime("%Y%m%d-%H%M%S")
     id = "#{name}_#{timestamp}"
     path = File.join(@snapshots, id)

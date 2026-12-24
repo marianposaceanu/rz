@@ -10,10 +10,4 @@ require_relative "../lib/watch"
 require_relative "../lib/layout"
 require_relative "../lib/restore"
 
-app = Rz.new
-begin
-  app.run(ARGV)
-rescue StandardError => error
-  app.box("ERROR", [error.message], true)
-  exit 1
-end
+Rz.new.run(ARGV)

@@ -14,18 +14,27 @@ module Platform
 end
 
 class Rz
-  VERSION = "0.7.0"
-  CAPTURE = File.read(File.expand_path("../libexec/snapshot-capture.applescript", __dir__))
-  GEOMETRY = File.read(File.expand_path("../libexec/split-geometry.applescript", __dir__))
-  PI_EXTENSION = File.read(File.expand_path("../libexec/pi-session-tracker.ts", __dir__))
+  VERSION = "0.7.0".freeze
+  CAPTURE = File.read(File.expand_path("../libexec/snapshot-capture.applescript", __dir__)).freeze
+  GEOMETRY = File.read(File.expand_path("../libexec/split-geometry.applescript", __dir__)).freeze
+  PI_EXTENSION = File.read(File.expand_path("../libexec/pi-session-tracker.ts", __dir__)).freeze
 
   def initialize
     @home = ENV.fetch("HOME")
-    @root = File.expand_path(ENV.fetch("RZ_STATE_DIR", File.join(@home, ".local/state/ghostty-rz")))
-    @snapshots = File.join(@root, "snapshots")
-    @watchers = File.join(@root, "watchers")
+    state_dir = ENV.fetch("RZ_STATE_DIR", File.join(@home, ".local/state/ghostty-rz"))
+    root = File.expand_path(state_dir)
+    @snapshots = File.join(root, "snapshots")
+    @watchers = File.join(root, "watchers")
     @executable = File.realpath(Platform.rz_executable)
+    @print_applescript = ENV.fetch("RZ_PRINT_APPLESCRIPT", "") == "1"
+    @script_dir = ENV.fetch("RZ_SCRIPT_DIR", nil)
+
+    pi_dir = ENV.fetch("PI_CODING_AGENT_DIR", "")
+    @pi_dir = pi_dir.empty? ? File.join(@home, ".pi/agent") : File.expand_path(pi_dir)
+    @pi_extension = File.join(@pi_dir, "extensions/rz-session-tracker.ts")
   end
+
+  private
 
   def command(*args)
     output, error, status = Open3.capture3(*args)
@@ -53,21 +62,16 @@ class Rz
     end
   end
 
-  def pi_dir
-    custom = ENV["PI_CODING_AGENT_DIR"].to_s
-    return File.join(@home, ".pi/agent") if custom.empty?
-    File.expand_path(custom)
-  end
-
   def install_pi
-    directory = File.join(pi_dir, "extensions")
-    FileUtils.mkdir_p(directory)
-    path = File.join(directory, "rz-session-tracker.ts")
-    if File.exist?(path) && !File.read(path).start_with?("// Managed by rz.")
-      raise "refusing to overwrite an unmanaged Pi extension: #{path}"
+    FileUtils.mkdir_p(File.dirname(@pi_extension))
+    if File.exist?(@pi_extension) && !File.read(@pi_extension).start_with?("// Managed by rz.")
+      raise "refusing to overwrite an unmanaged Pi extension: #{@pi_extension}"
     end
-    atomic_write(path, PI_EXTENSION)
-    box("PI SESSION SUPPORT", [label("INSTALLED", path),
-      label("NEXT", "Run /reload in existing Pi terminals, or start Pi again.")])
+
+    atomic_write(@pi_extension, PI_EXTENSION)
+    box("PI SESSION SUPPORT", [
+      label("INSTALLED", @pi_extension),
+      label("NEXT", "Run /reload in existing Pi terminals, or start Pi again.")
+    ])
   end
 end

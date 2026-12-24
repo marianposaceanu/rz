@@ -1,9 +1,16 @@
 class Rz
+  LABEL_PREFIX = /
+    \A [A-Z0-9.]           # Start with a label character.
+    [A-Z0-9. ]{0,10} [ ]{2} # Up to 11 columns followed by the two-space gutter.
+  /x.freeze
+
+  private
+
   def label(name, value)
     "#{name.ljust(11)}  #{value}"
   end
 
-  def box(title, lines, error = false)
+  def box(title, lines, error: false)
     columns = Platform.rz_columns(error ? 2 : 1)
     width = (columns > 0 ? columns.clamp(5, 92) : 92) - 4
     rule = "─" * (width + 2)
@@ -31,7 +38,7 @@ class Rz
   def wrap(text, width)
     line = text.rstrip
     return [line] if display_width(line) <= width
-    indent = line.match?(/\A[A-Z0-9.][A-Z0-9. ]{0,10}  /) ? 13 : line[/\A */].size
+    indent = line.match?(LABEL_PREFIX) ? 13 : line[/\A */].size
     prefix = " " * [indent, width - 1].min
     parts = []
     while display_width(line) > width

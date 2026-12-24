@@ -168,19 +168,22 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
     } else if cli.watch_stop {
         Command::WatchStop
     } else if let Some(args) = cli.watch_worker {
+        let [token, name, interval, owner, started, scope, window, path]: [String; 8] = args
+            .try_into()
+            .expect("Clap requires eight watcher arguments");
         Command::WatchWorker(WorkerOptions {
-            token: args[0].clone(),
-            name: args[1].clone(),
-            interval_seconds: args[2].parse()?,
-            owner_pid: args[3].parse()?,
-            owner_started_at: args[4].clone(),
-            scope: match args[5].as_str() {
+            token,
+            name,
+            interval_seconds: interval.parse()?,
+            owner_pid: owner.parse()?,
+            owner_started_at: started,
+            scope: match scope.as_str() {
                 "current-window" => WatchScope::CurrentWindow,
                 "all-windows" => WatchScope::AllWindows,
                 _ => bail!("invalid watcher scope"),
             },
-            window_id: (args[6] != "-").then(|| args[6].clone()),
-            state_path: args[7].clone(),
+            window_id: (window != "-").then_some(window),
+            state_path: path,
         })
     } else if let Some(age_seconds) = cli.clean {
         Command::Clean {

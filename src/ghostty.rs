@@ -10,7 +10,7 @@ use chrono::Local;
 
 use crate::{
     command,
-    layout::{Layout, Rect},
+    layout::Layout,
     model::{
         Agent, AgentSession, CaptureRow, Position, SNAPSHOT_VERSION, Scope, SessionKey, Size,
         Snapshot, Tab, Terminal, Window,
@@ -18,31 +18,6 @@ use crate::{
 };
 
 const SPLIT_GEOMETRY: &str = include_str!("../libexec/split-geometry.applescript");
-
-const CAPTURE_HEADER: [&str; 22] = [
-    "window_index",
-    "window_id",
-    "window_name",
-    "window_x",
-    "window_y",
-    "window_width",
-    "window_height",
-    "tab_index",
-    "tab_id",
-    "tab_name",
-    "tab_selected",
-    "terminal_index",
-    "terminal_id",
-    "terminal_name",
-    "terminal_focused",
-    "working_directory",
-    "scrollback_path",
-    "tty",
-    "pane_x",
-    "pane_y",
-    "pane_width",
-    "pane_height",
-];
 
 pub fn ensure_running() -> Result<()> {
     version()
@@ -113,78 +88,38 @@ pub fn capture(
     parse_capture(&output)
 }
 
+const CAPTURE_HEADER: &str = concat!(
+    "window_index\twindow_id\twindow_name\twindow_x\twindow_y\twindow_width\twindow_height\t",
+    "tab_index\ttab_id\ttab_name\ttab_selected\tterminal_index\tterminal_id\tterminal_name\t",
+    "terminal_focused\tworking_directory\tscrollback_path\ttty\tpane_x\tpane_y\tpane_width\tpane_height",
+);
+
 fn parse_capture(output: &str) -> Result<Vec<CaptureRow>> {
-    let mut lines = output.lines().filter(|line| !line.is_empty());
-    let header = lines
-        .next()
-        .map(|line| line.split('\t').collect::<Vec<_>>())
-        .unwrap_or_default();
-    if header != CAPTURE_HEADER {
+    // The bridge emits literal titles and paths. A leading quote is data.
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .quoting(false)
+        .flexible(true)
+        .from_reader(output.as_bytes());
+    let headers = reader.headers()?.clone();
+    if headers.iter().ne(CAPTURE_HEADER.split('\t')) {
         bail!("unexpected Ghostty capture format");
     }
-    lines.map(parse_capture_row).collect()
-}
-
-fn parse_capture_row(line: &str) -> Result<CaptureRow> {
-    let mut values = line.split('\t').collect::<Vec<_>>();
-    if (15..CAPTURE_HEADER.len()).contains(&values.len()) {
-        values.resize(CAPTURE_HEADER.len(), "");
-    }
-    if values.len() != CAPTURE_HEADER.len() {
-        bail!("malformed Ghostty capture row");
-    }
-    Ok(CaptureRow {
-        window_index: parse_number(values[0], "window index")?,
-        window_id: values[1].to_owned(),
-        window_name: values[2].to_owned(),
-        window_x: parse_optional_number(values[3], "window x")?,
-        window_y: parse_optional_number(values[4], "window y")?,
-        window_width: parse_optional_number(values[5], "window width")?,
-        window_height: parse_optional_number(values[6], "window height")?,
-        tab_index: parse_number(values[7], "tab index")?,
-        tab_id: values[8].to_owned(),
-        tab_name: values[9].to_owned(),
-        tab_selected: values[10].eq_ignore_ascii_case("true"),
-        terminal_index: parse_number(values[11], "terminal index")?,
-        terminal_id: values[12].to_owned(),
-        tty: values[17].to_owned(),
-        frame: if values[18..22].iter().all(|value| !value.is_empty()) {
-            Some(Rect {
-                x: parse_number(values[18], "pane x")?,
-                y: parse_number(values[19], "pane y")?,
-                width: parse_number(values[20], "pane width")?,
-                height: parse_number(values[21], "pane height")?,
-            })
-        } else {
-            None
-        },
-        terminal_name: values[13].to_owned(),
-        terminal_focused: values[14].eq_ignore_ascii_case("true"),
-        working_directory: PathBuf::from(values[15]),
-        scrollback_path: (!values[16].is_empty()).then(|| PathBuf::from(values[16])),
-        scrollback_file: None,
-        agent_session: None,
-    })
-}
-
-fn parse_number<T>(value: &str, label: &str) -> Result<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    value.parse().with_context(|| format!("invalid {label}"))
-}
-
-fn parse_optional_number<T>(value: &str, label: &str) -> Result<Option<T>>
-where
-    T: std::str::FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        parse_number(value, label).map(Some)
-    }
+    reader
+        .records()
+        .map(|record| {
+            let mut row = record?;
+            // The command runner trims trailing tabs, including empty geometry fields.
+            if !(15..=headers.len()).contains(&row.len()) {
+                bail!("malformed Ghostty capture row");
+            }
+            while row.len() < headers.len() {
+                row.push_field("");
+            }
+            row.deserialize(Some(&headers))
+                .context("invalid Ghostty capture row")
+        })
+        .collect()
 }
 
 pub struct SnapshotInput<'a> {
@@ -221,7 +156,7 @@ fn captured_terminal(row: &CaptureRow) -> Terminal {
             .filter(|s| s.agent == Agent::Pi)
             .and_then(|s| s.session_file.as_ref())
             .map(|file| file.to_string_lossy().into_owned()),
-        frame: row.frame,
+        frame: row.frame(),
     }
 }
 
@@ -735,6 +670,7 @@ fn shell_word(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Rect;
 
     fn terminal() -> Terminal {
         Terminal {
@@ -757,7 +693,7 @@ mod tests {
     fn parses_capture_tsv() {
         let output = format!(
             "{}\n2\twindow-current\tWork\t100\t120\t1200\t800\t1\ttab-1\tProject\ttrue\t1\tterminal-1\tamp\ttrue\t/tmp/project\t\t/dev/ttys001\n",
-            CAPTURE_HEADER.join("\t")
+            CAPTURE_HEADER
         );
         let rows = parse_capture(&output).unwrap();
         assert_eq!(rows.len(), 1);
@@ -765,6 +701,22 @@ mod tests {
         assert_eq!(rows[0].working_directory, Path::new("/tmp/project"));
         assert_eq!(rows[0].scrollback_path, None);
         assert_eq!(rows[0].tty, "/dev/ttys001");
+    }
+
+    #[test]
+    fn capture_preserves_literal_quotes_and_trailing_empty_columns() {
+        let pane = "1\tw\tWork\t\t\t\t\t1\tt\tTest\ttrue\t1\tp\t\"東京\"\ttrue";
+        let output =
+            format!("{CAPTURE_HEADER}\n{pane}\n{pane}\t/tmp\t\t/dev/ttys001\t-5\t0\t640\t480");
+        let rows = parse_capture(&output).unwrap();
+        assert_eq!(rows[0].terminal_name, "\"東京\"");
+        assert_eq!(rows[0].frame(), None);
+        assert!(rows[0].tty.is_empty());
+        assert_eq!(rows[1].frame().unwrap().x, -5);
+        assert!(parse_capture(&format!("{output}\textra")).is_err());
+        assert!(parse_capture(&format!("{CAPTURE_HEADER}\n1\tw")).is_err());
+        assert!(parse_capture(&output.replace("window_id", "wrong")).is_err());
+        assert!(parse_capture(&output.replace("-5", "invalid")).is_err());
     }
 
     #[test]

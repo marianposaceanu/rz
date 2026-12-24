@@ -253,7 +253,8 @@ impl SessionRef<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureRow {
     pub window_index: usize,
     pub window_id: String,
@@ -268,17 +269,31 @@ pub struct CaptureRow {
     pub tab_selected: bool,
     pub terminal_index: usize,
     pub terminal_id: String,
-    pub tty: String,
-    pub frame: Option<Rect>,
     pub terminal_name: String,
     pub terminal_focused: bool,
     pub working_directory: PathBuf,
     pub scrollback_path: Option<PathBuf>,
+    pub tty: String,
+    pub pane_x: Option<i64>,
+    pub pane_y: Option<i64>,
+    pub pane_width: Option<i64>,
+    pub pane_height: Option<i64>,
+    #[serde(skip)]
     pub scrollback_file: Option<String>,
+    #[serde(skip)]
     pub agent_session: Option<AgentSession>,
 }
 
 impl CaptureRow {
+    pub fn frame(&self) -> Option<Rect> {
+        Some(Rect {
+            x: self.pane_x?,
+            y: self.pane_y?,
+            width: self.pane_width?,
+            height: self.pane_height?,
+        })
+    }
+
     pub fn has_geometry(&self) -> bool {
         self.window_x.is_some()
             && self.window_y.is_some()

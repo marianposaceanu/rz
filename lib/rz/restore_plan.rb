@@ -7,24 +7,53 @@ class RZ::RestorePlan
     "claude" => "--resume"
   }.freeze
 
-  attr_reader :duplicates
+  # Run after the caller exits so a closing window cannot interrupt rz.
+  CLOSE_WINDOW = <<~APPLESCRIPT.freeze
+    set rzTerminalToClose to focused terminal of selected tab of rzWindowToClose
+    perform action "close_window" on rzTerminalToClose
+    delay 0.2
+    tell application "System Events"
+      tell process "Ghostty"
+        set rzDidConfirmClose to false
+        repeat 10 times
+          repeat with rzUiWindow in every window
+            if exists sheet 1 of rzUiWindow then
+              if exists static text "Close Window?" of sheet 1 of rzUiWindow then
+                click button "Close" of sheet 1 of rzUiWindow
+                set rzDidConfirmClose to true
+                exit repeat
+              end if
+            end if
+          end repeat
+          if rzDidConfirmClose then exit repeat
+          delay 0.05
+        end repeat
+      end tell
+    end tell
+    end try
+  APPLESCRIPT
 
-  def initialize(directory, executable:, home:, keep_existing:, running:)
-    @directory = directory
+  attr_reader :script, :warnings
+
+  def initialize(snapshot, executable:, home:, keep_existing:, running:)
+    @directory = snapshot.path
     @executable = executable
     @home = home
-    @running = running
+    @running_sessions = running
     # Login shells may omit the PATH entries from the user's interactive shell.
     @search_path = ENV.fetch("PATH", "").split(":").reject(&:empty?)
-    @duplicates = []
-    @ready = keep_existing ? nil : "/tmp/ghostty-rz-#{Process.pid}-#{SecureRandom.hex(6)}.ready"
+    @warnings = []
+    @ready_file = keep_existing ? nil : "/tmp/ghostty-rz-#{Process.pid}-#{SecureRandom.hex(6)}.ready"
     @lines = [RZ::Ghostty::GEOMETRY, "set rzGeometryFailures to 0", 'tell application "Ghostty"', "activate"]
-    @focus = ""
+    @focused_terminal = ""
+    @script = build_script(snapshot.windows)
   end
 
-  def build(snapshot)
-    @lines << "set rzExistingWindowIds to id of every window" if @ready
-    snapshot.windows.each_with_index do |window, offset|
+  private
+
+  def build_script(windows)
+    @lines << "set rzExistingWindowIds to id of every window" if @ready_file
+    windows.each_with_index do |window, offset|
       window_var = "rzWindow#{offset + 1}"
       selected = ""
       splits = []
@@ -38,16 +67,14 @@ class RZ::RestorePlan
       @lines.concat(splits)
       @lines << "select tab #{selected}" unless selected.empty?
     end
-    @lines << "focus #{@focus}" unless @focus.empty?
-    append_close_existing_windows if @ready
+    @lines << "focus #{@focused_terminal}" unless @focused_terminal.empty?
+    append_close_existing_windows if @ready_file
     @lines << "end tell"
     @lines << 'if rzGeometryFailures > 0 then return "Window or pane bounds could not be matched for " ' \
               '& rzGeometryFailures & " adjustment(s); display or size limits may apply."'
     @lines << 'return ""'
     @lines.join("\n")
   end
-
-  private
 
   def append_tab(window, tab, suffix, splits, first_tab:)
     terminals = tab["terminals"]
@@ -85,7 +112,7 @@ class RZ::RestorePlan
     index = terminals.index { |pane| pane["focused"] } || 0
     focus = "rzTerminal#{suffix}_#{index + 1}"
     splits << "focus #{focus}"
-    @focus = focus if tab["selected"]
+    @focused_terminal = focus if tab["selected"]
   end
 
   def terminal_indices(node)
@@ -157,7 +184,7 @@ class RZ::RestorePlan
     cwd = @home if cwd.empty?
     host = shell_quote(Socket.gethostname)
     commands = ["/usr/bin/printf '\\033]7;kitty-shell-cwd://%s%s\\007' #{host} #{shell_quote(cwd)}"]
-    commands << "until [ -e #{shell_quote(@ready)} ]; do /bin/sleep 0.1; done" if @ready
+    commands << "until [ -e #{shell_quote(@ready_file)} ]; do /bin/sleep 0.1; done" if @ready_file
     history = scrollback_command(pane["scrollback_file"])
     commands << history if history
     commands << resume_command(pane)
@@ -192,11 +219,11 @@ class RZ::RestorePlan
     return shell unless agent
 
     id = pane[RZ::SESSION_FIELDS[agent]]
-    duplicate = @running.any? { |session| session["agent"] == agent && session["session_id"] == id }
+    duplicate = @running_sessions.any? { |session| session["agent"] == agent && session["session_id"] == id }
     if duplicate
       unit = agent == "amp" ? "thread" : "session"
       message = "#{agent.capitalize} #{unit} already running"
-      @duplicates << "#{message}; opened a shell: #{id}"
+      @warnings << "#{message}; opened a shell: #{id}"
       return "/usr/bin/printf '\\n[rz] #{message}: %s\\n' #{shell_quote(id)}; #{shell}"
     end
     binary = agent_binary(agent)
@@ -208,34 +235,8 @@ class RZ::RestorePlan
     "exec #{binary} #{RESUME_ACTIONS.fetch(agent)} #{shell_quote(id)}"
   end
 
-  # Run after the caller exits so a closing window cannot interrupt rz.
-  CLOSE_WINDOW = <<~APPLESCRIPT.freeze
-    set rzTerminalToClose to focused terminal of selected tab of rzWindowToClose
-    perform action "close_window" on rzTerminalToClose
-    delay 0.2
-    tell application "System Events"
-      tell process "Ghostty"
-        set rzDidConfirmClose to false
-        repeat 10 times
-          repeat with rzUiWindow in every window
-            if exists sheet 1 of rzUiWindow then
-              if exists static text "Close Window?" of sheet 1 of rzUiWindow then
-                click button "Close" of sheet 1 of rzUiWindow
-                set rzDidConfirmClose to true
-                exit repeat
-              end if
-            end if
-          end repeat
-          if rzDidConfirmClose then exit repeat
-          delay 0.05
-        end repeat
-      end tell
-    end tell
-    end try
-  APPLESCRIPT
-
   def append_close_existing_windows
-    ready_path = shell_quote(@ready)
+    ready_path = shell_quote(@ready_file)
     ready_command = "/usr/bin/touch -- #{ready_path}; /bin/sleep 5; /bin/rm -f -- #{ready_path}"
     helper_action = "do shell script #{applescript_string(ready_command)}"
 

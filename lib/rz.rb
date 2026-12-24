@@ -110,17 +110,16 @@ class RZ
 
     running = keep_existing ? @sessions.discover(@ghostty.terminal_ttys) : []
     plan = RestorePlan.new(
-      snapshot.path,
+      snapshot,
       executable: @executable,
       home: @home,
       keep_existing: keep_existing,
       running: running
     )
-    script = plan.build(snapshot)
-    return puts(script) if @print_applescript
+    return puts(plan.script) if @print_applescript
 
-    output = @ghostty.execute(script)
-    warnings = plan.duplicates.uniq
+    output = @ghostty.execute(plan.script)
+    warnings = plan.warnings.uniq
     warnings << output unless output.empty?
     @printer.restored(snapshot, keep_existing: keep_existing, warnings: warnings)
   end

@@ -183,6 +183,21 @@ class RZTest < Minitest::Test
     assert_includes cli("-l", "1"), "left/right + top/bottom"
   end
 
+  def test_restore_reports_the_result_from_ghostty
+    snapshot = save("--no-scrollback")
+    executable("osascript", <<~'SH')
+      case "$2" in
+        *"new surface configuration"*) echo "Window size limited" ;;
+        *) exit 99 ;;
+      esac
+    SH
+    @env["RZ_PRINT_APPLESCRIPT"] = "0"
+    output = cli("--restore")
+    assert_includes output, "WORKSPACE RESTORED"
+    assert_includes output, snapshot["id"]
+    assert_includes output, "Window size limited"
+  end
+
   def test_missing_geometry_warns_and_invalid_layout_stops_restore
     capture(row(1, frame: []), row(2, frame: []))
     snapshot = save

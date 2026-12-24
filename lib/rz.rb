@@ -33,10 +33,7 @@ class RZ
     @print_applescript = ENV.fetch("RZ_PRINT_APPLESCRIPT", "") == "1"
     @ghostty = Ghostty.new
     @watcher = Watcher.new(File.join(root, "watchers"), executable: @executable, ghostty: @ghostty, store: @store)
-
-    processes = ProcessTable.new
-    @pi_tracker = PiTracker.new(@home, processes: processes)
-    @sessions = AgentSessions.new(@home, processes: processes, pi_tracker: @pi_tracker)
+    @sessions = AgentSessions.new(@home)
   end
 
   def run(argv)
@@ -95,7 +92,7 @@ class RZ
   end
 
   def install_pi
-    path = @pi_tracker.install
+    path = @sessions.install_pi_tracker
     lines = [
       label("INSTALLED", path),
       label("NEXT", "Run /reload in existing Pi terminals, or start Pi again.")

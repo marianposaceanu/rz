@@ -1,11 +1,15 @@
 class RZ::AgentSessions
   AMP_THREAD = /T-#{RZ::UUID}/i.freeze
 
-  def initialize(home, processes:, pi_tracker:)
+  def initialize(home, processes: nil, pi_tracker: nil)
     @home = home
-    @processes = processes
-    @pi_tracker = pi_tracker
-    @codex = RZ::CodexThreads.new(home, processes: processes)
+    @processes = processes || RZ::ProcessTable.new
+    @pi_tracker = pi_tracker || RZ::PiTracker.new(home, processes: @processes)
+    @codex = RZ::CodexThreads.new(home, processes: @processes)
+  end
+
+  def install_pi_tracker
+    @pi_tracker.install
   end
 
   def discover(ttys, captured: nil, warnings: [])

@@ -1,35 +1,29 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::Local;
 
 use crate::{
     command,
     layout::Layout,
     model::{
-        Agent, AgentSession, CaptureRow, Position, SNAPSHOT_VERSION, Scope, SessionKey, Size,
-        Snapshot, Tab, Terminal, Window,
+        Agent, AgentSession, CaptureRow, Position, SessionKey, Size, Snapshot, Tab, Terminal,
+        Window,
     },
 };
 
 const SPLIT_GEOMETRY: &str = include_str!("../libexec/split-geometry.applescript");
 
-pub fn ensure_running() -> Result<()> {
-    version()
-        .map(|_| ())
-        .map_err(|_| anyhow::anyhow!("Ghostty must be running to save a snapshot"))
-}
-
-pub fn version() -> Result<String> {
+pub fn ensure_running() -> Result<String> {
     command::run(
         "osascript",
-        &["-e", "tell application \"Ghostty\" to get version"],
+        &["-e", r#"tell application "Ghostty" to get version"#],
     )
+    .map_err(|_| anyhow::anyhow!("Ghostty must be running to save a snapshot"))
 }
 
 pub fn terminal_ttys() -> Result<HashSet<String>> {
@@ -85,7 +79,15 @@ pub fn capture(
         args.push(OsString::from(window_id));
     }
     let output = command::run("osascript", &args)?;
-    parse_capture(&output)
+    let mut rows = parse_capture(&output)?;
+    if rows.is_empty() {
+        if let Some(window_id) = window_id {
+            bail!("Ghostty window {window_id:?} is no longer available");
+        }
+        bail!("Ghostty has no restorable terminal surfaces");
+    }
+    rows.sort_by_key(|r| (r.window_index, r.tab_index, r.terminal_index));
+    Ok(rows)
 }
 
 const CAPTURE_HEADER: &str = concat!(
@@ -122,20 +124,11 @@ fn parse_capture(output: &str) -> Result<Vec<CaptureRow>> {
         .collect()
 }
 
-pub struct SnapshotInput<'a> {
-    pub name: &'a str,
-    pub id: &'a str,
-    pub timestamp: &'a str,
-    pub rows: &'a [CaptureRow],
-    pub process_sessions: &'a [AgentSession],
-    pub warnings: Vec<String>,
-    pub capture_scrollback: bool,
-    pub target_window_id: Option<&'a str>,
-    pub ghostty_version: String,
-}
-
-fn captured_terminal(row: &CaptureRow) -> Terminal {
-    let session = row.agent_session.as_ref();
+fn captured_terminal(row: &CaptureRow, session: Option<&AgentSession>) -> Terminal {
+    let cwd = match session {
+        Some(s) if s.agent == Agent::Pi || row.working_directory.as_os_str().is_empty() => &s.cwd,
+        _ => &row.working_directory,
+    };
     let id = |agent| {
         session
             .filter(|s| s.agent == agent)
@@ -146,7 +139,7 @@ fn captured_terminal(row: &CaptureRow) -> Terminal {
         id: Some(row.terminal_id.clone()),
         name: row.terminal_name.clone(),
         focused: row.terminal_focused,
-        working_directory: row.working_directory.to_string_lossy().into_owned(),
+        working_directory: cwd.to_string_lossy().into_owned(),
         scrollback_file: row.scrollback_file.clone(),
         codex_session_id: id(Agent::Codex),
         amp_thread_id: id(Agent::Amp),
@@ -160,116 +153,68 @@ fn captured_terminal(row: &CaptureRow) -> Terminal {
     }
 }
 
-pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
-    let mut rows = input.rows.iter().collect::<Vec<_>>();
-    rows.sort_by_key(|r| (r.window_index, r.tab_index, r.terminal_index));
-    let windows = rows
-        .chunk_by(|a, b| a.window_index == b.window_index)
-        .map(|window| {
-            let first = window[0];
-            let tabs = window
-                .chunk_by(|a, b| a.tab_index == b.tab_index)
-                .map(|tab| {
-                    let first = tab[0];
-                    let terminals = tab
-                        .iter()
-                        .map(|row| captured_terminal(row))
-                        .collect::<Vec<_>>();
-                    let layout = if terminals.len() == 1 {
-                        Some(Layout::Leaf {
-                            terminal: terminals[0].index,
-                        })
-                    } else {
-                        terminals
-                            .iter()
-                            .map(|terminal| terminal.frame.map(|frame| (terminal.index, frame)))
-                            .collect::<Option<Vec<_>>>()
-                            .and_then(|frames| Layout::infer(&frames))
-                    };
-                    Tab {
-                        index: first.tab_index,
-                        id: Some(first.tab_id.clone()),
-                        name: first.tab_name.clone(),
-                        selected: first.tab_selected,
-                        terminals,
-                        layout,
-                    }
+pub fn windows(
+    rows: &[CaptureRow],
+    assignments: &HashMap<&str, &AgentSession>,
+    warnings: &mut Vec<String>,
+) -> Vec<Window> {
+    let mut windows = Vec::new();
+    for window in rows.chunk_by(|a, b| a.window_index == b.window_index) {
+        let first = &window[0];
+        let mut tabs = Vec::new();
+        for tab in window.chunk_by(|a, b| a.tab_index == b.tab_index) {
+            let row = &tab[0];
+            let terminals = tab
+                .iter()
+                .map(|pane| {
+                    captured_terminal(pane, assignments.get(pane.terminal_id.as_str()).copied())
                 })
                 .collect();
-            Window {
-                index: first.window_index,
-                id: Some(first.window_id.clone()),
-                name: first.window_name.clone(),
-                position: first
-                    .window_x
-                    .zip(first.window_y)
-                    .map(|(x, y)| Position { x, y }),
-                size: first
-                    .window_width
-                    .zip(first.window_height)
-                    .map(|(width, height)| Size { width, height }),
-                tabs,
-            }
-        })
-        .collect::<Vec<_>>();
-    let tabs_count = windows.iter().map(|window| window.tabs.len()).sum();
-    let detected = |agent| {
-        input
-            .process_sessions
-            .iter()
-            .filter(|s| s.agent == agent)
-            .cloned()
-            .collect()
-    };
-    let mut warnings = input.warnings;
-    for window in &windows {
-        for tab in &window.tabs {
-            if tab.terminals.len() > 1 && tab.layout.is_none() {
+            let layout = tab_layout(tab);
+            if layout.is_none() {
                 warnings.push(format!(
                     "Split layout for tab {}.{} was unavailable; unzoom panes and grant Accessibility permission before saving. It will restore as right-hand splits.",
-                    window.index, tab.index
+                    row.window_index, row.tab_index
                 ));
             }
+            tabs.push(Tab {
+                index: row.tab_index,
+                id: Some(row.tab_id.clone()),
+                name: row.tab_name.clone(),
+                selected: row.tab_selected,
+                terminals,
+                layout,
+            });
         }
+        windows.push(Window {
+            index: first.window_index,
+            id: Some(first.window_id.clone()),
+            name: first.window_name.clone(),
+            position: first
+                .window_x
+                .zip(first.window_y)
+                .map(|(x, y)| Position { x, y }),
+            size: first
+                .window_width
+                .zip(first.window_height)
+                .map(|(width, height)| Size { width, height }),
+            tabs,
+        });
     }
-    Snapshot {
-        version: SNAPSHOT_VERSION,
-        name: input.name.to_owned(),
-        id: input.id.to_owned(),
-        saved_at: Local::now().to_rfc3339(),
-        timestamp: input.timestamp.to_owned(),
-        ghostty_version: input.ghostty_version,
-        rz_version: env!("CARGO_PKG_VERSION").into(),
-        scrollback_bytes: None,
-        scrollback_stored_bytes: None,
-        tabs_count,
-        terminals_count: input.rows.len(),
-        scrollback_captured: input.capture_scrollback,
-        scope: match input.target_window_id {
-            Some(window_id) => Scope::Window {
-                window_id: window_id.to_owned(),
-            },
-            None => Scope::AllWindows,
-        },
-        windows,
-        detected_codex_sessions: detected(Agent::Codex),
-        detected_amp_threads: detected(Agent::Amp),
-        detected_claude_sessions: detected(Agent::Claude),
-        detected_pi_sessions: detected(Agent::Pi),
-        warnings,
-        limitations: vec![
-            "Pane bounds are restored for the saved window size; macOS window constraints can limit an exact match."
-                .into(),
-            if input.capture_scrollback {
-                "Scrollback restores as plain text output, without original styling or interactive state."
-                    .into()
-            } else {
-                "Scrollback was intentionally skipped for this fast snapshot.".into()
-            },
-            "Only Codex, Amp, Claude, and Pi sessions are resumed; arbitrary child processes are not reconstructible."
-                .into(),
-        ],
+    windows
+}
+
+fn tab_layout(rows: &[CaptureRow]) -> Option<Layout> {
+    if let [row] = rows {
+        return Some(Layout::Leaf {
+            terminal: row.terminal_index,
+        });
     }
+    let frames = rows
+        .iter()
+        .map(|row| Some((row.terminal_index, row.frame()?)))
+        .collect::<Option<Vec<_>>>()?;
+    Layout::infer(&frames)
 }
 
 #[derive(Debug)]

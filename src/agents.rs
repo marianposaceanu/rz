@@ -643,11 +643,11 @@ fn parse_elapsed_seconds(value: &str) -> Option<i64> {
 
 /// Ghostty 1.4 exposes the same TTY as ps. Never move an agent across
 /// terminals to fill a gap, even if its title and working directory match.
-pub fn assign_sessions(
-    rows: &[CaptureRow],
-    sessions: &[AgentSession],
+pub fn assign_sessions<'a>(
+    rows: &'a [CaptureRow],
+    sessions: &'a [AgentSession],
     warn_for_all_sessions: bool,
-) -> (HashMap<String, AgentSession>, Vec<String>) {
+) -> (HashMap<&'a str, &'a AgentSession>, Vec<String>) {
     let mut assignments = HashMap::new();
     let mut warnings = Vec::new();
     let mut claimed = HashSet::new();
@@ -670,7 +670,7 @@ pub fn assign_sessions(
             }
             Some(_) if !claimed.insert(session.key()) => "conversation already assigned",
             Some(row) => {
-                assignments.insert(row.terminal_id.clone(), session.clone());
+                assignments.insert(row.terminal_id.as_str(), session);
                 continue;
             }
         };
@@ -729,29 +729,13 @@ mod tests {
     fn row(id: &str, title: &str, cwd: &str) -> CaptureRow {
         CaptureRow {
             window_index: 1,
-            window_id: "window".into(),
-            window_name: "Work".into(),
-            window_x: None,
-            window_y: None,
-            window_width: None,
-            window_height: None,
             tab_index: 1,
-            tab_id: "tab".into(),
-            tab_name: "Project".into(),
-            tab_selected: true,
             terminal_index: 1,
             terminal_id: id.into(),
-            tty: String::new(),
-            pane_x: None,
-            pane_y: None,
-            pane_width: None,
-            pane_height: None,
             terminal_name: title.into(),
             terminal_focused: true,
             working_directory: cwd.into(),
-            scrollback_path: None,
-            scrollback_file: None,
-            agent_session: None,
+            ..Default::default()
         }
     }
 
@@ -995,7 +979,8 @@ mod tests {
         let fresh_but_misattributed =
             session(Agent::Codex, "ttys001", "/Users/me/work/fws-cms", "wrong");
         let rows = &rows[..1];
-        let (assigned, _) = assign_sessions(rows, &[fresh_but_misattributed], false);
+        let (assigned, _) =
+            assign_sessions(rows, std::slice::from_ref(&fresh_but_misattributed), false);
         assert!(assigned.is_empty());
     }
 
@@ -1026,7 +1011,8 @@ mod tests {
             session(Agent::Pi, "ttys001", "/tmp/project", "one"),
             session(Agent::Pi, "ttys002", "/tmp/project", "two"),
         ];
-        let (assigned, warnings) = assign_sessions(&[first, second], &sessions, true);
+        let rows = [first, second];
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert!(warnings.is_empty());
         assert_eq!(assigned["first"].session_id, "two");
         assert_eq!(assigned["second"].session_id, "one");
@@ -1049,7 +1035,8 @@ mod tests {
                 session(agent, "ttys001", "/tmp/project", "one"),
                 session(agent, "ttys002", "/tmp/project", "two"),
             ];
-            let (assigned, warnings) = assign_sessions(&[left, right], &sessions, true);
+            let rows = [left, right];
+            let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
             assert!(warnings.is_empty());
             assert_eq!(assigned["left"].session_id, "two");
             assert_eq!(assigned["right"].session_id, "one");
@@ -1061,7 +1048,8 @@ mod tests {
         let mut pane = row("other", "project", "/tmp/project");
         pane.tty = "/dev/ttys002".into();
         let sessions = [session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID)];
-        let (assigned, warnings) = assign_sessions(&[pane], &sessions, false);
+        let rows = [pane];
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, false);
         assert!(assigned.is_empty());
         assert!(warnings.is_empty());
     }
@@ -1075,7 +1063,8 @@ mod tests {
         assert!(assigned.is_empty());
         assert_eq!(warnings.len(), 1);
         pane.terminal_name = "project".into();
-        let (assigned, warnings) = assign_sessions(&[pane], &sessions, true);
+        let rows = [pane];
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert_eq!(assigned["pane"].session_id, CODEX_ID);
         assert!(warnings.is_empty());
     }
@@ -1206,8 +1195,8 @@ mod tests {
         rows.reverse();
         let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert!(warnings.is_empty());
-        for session in sessions {
-            assert_eq!(assigned[&session.tty], session);
+        for session in &sessions {
+            assert_eq!(assigned[session.tty.as_str()], session);
         }
     }
 
@@ -1219,7 +1208,8 @@ mod tests {
             session(Agent::Claude, "ttys001", "/tmp", CLAUDE_ID),
             session(Agent::Amp, "ttys001", "/tmp", AMP_ID),
         ];
-        let (assigned, warnings) = assign_sessions(&[pane], &sessions, true);
+        let rows = [pane];
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert!(assigned.is_empty());
         assert_eq!(warnings.len(), 2);
     }
@@ -1240,7 +1230,8 @@ mod tests {
                 .is_empty()
         );
         b.tty = "/dev/ttys002".into();
-        let (assigned, warnings) = assign_sessions(&[a, b], &sessions, true);
+        let rows = [a, b];
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert_eq!(assigned.len(), 1);
         assert_eq!(warnings.len(), 1);
     }
@@ -1249,7 +1240,8 @@ mod tests {
     fn never_attaches_by_title_when_tty_is_missing() {
         let pane = row("unknown", "project", "/tmp/project");
         let sessions = [session(Agent::Codex, "ttys001", "/tmp/project", CODEX_ID)];
-        let (assigned, warnings) = assign_sessions(&[pane], &sessions, true);
+        let rows = [pane];
+        let (assigned, warnings) = assign_sessions(&rows, &sessions, true);
         assert!(assigned.is_empty());
         assert_eq!(warnings.len(), 1);
     }

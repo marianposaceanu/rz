@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const SNAPSHOT_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
     #[serde(default)]
@@ -163,11 +163,14 @@ impl Terminal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Amp,
     Claude,
+    #[default]
     Codex,
     Pi,
 }
@@ -187,9 +190,7 @@ impl Agent {
     pub const fn unit(self) -> &'static str {
         match self {
             Self::Amp => "thread",
-            Self::Claude => "session",
-            Self::Codex => "session",
-            Self::Pi => "session",
+            Self::Claude | Self::Codex | Self::Pi => "session",
         }
     }
 }
@@ -207,7 +208,7 @@ impl fmt::Display for Agent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSession {
-    #[serde(default = "default_agent")]
+    #[serde(default)]
     pub agent: Agent,
     pub pid: u32,
     pub tty: String,
@@ -217,10 +218,6 @@ pub struct AgentSession {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_file: Option<PathBuf>,
-}
-
-const fn default_agent() -> Agent {
-    Agent::Codex
 }
 
 impl AgentSession {
@@ -253,7 +250,7 @@ impl SessionRef<'_> {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureRow {
     pub window_index: usize,
@@ -280,8 +277,6 @@ pub struct CaptureRow {
     pub pane_height: Option<i64>,
     #[serde(skip)]
     pub scrollback_file: Option<String>,
-    #[serde(skip)]
-    pub agent_session: Option<AgentSession>,
 }
 
 impl CaptureRow {

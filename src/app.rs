@@ -16,7 +16,7 @@ use crate::{
     agents,
     cli::{self, Command, RestoreOptions, SaveOptions},
     command, ghostty,
-    model::{Agent, SNAPSHOT_VERSION, Scope, Snapshot},
+    model::{Agent, CaptureRow, SNAPSHOT_VERSION, Scope, Snapshot},
     pi, storage,
     store::{SnapshotEntry, SnapshotStore},
     tui,
@@ -113,135 +113,56 @@ impl App {
 
     pub(crate) fn save_snapshot(&self, options: SaveOptions) -> Result<SnapshotEntry> {
         validate_name(&options.name)?;
-        ghostty::ensure_running()?;
-        let target_window_id = match (&options.window_id, options.current_window) {
-            (Some(id), _) => Some(id.clone()),
-            (None, true) => Some(ghostty::current_window_id()?),
-            (None, false) => None,
+        let ghostty_version = ghostty::ensure_running()?;
+        let window_id = match options.window_id {
+            None if options.current_window => Some(ghostty::current_window_id()?),
+            id => id,
         };
         let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-        let snapshot_id = format!("{}_{}", options.name, timestamp);
+        let id = format!("{}_{timestamp}", options.name);
         fs::create_dir_all(&self.snapshots.root)?;
-        let final_dir = self.snapshots.root.join(&snapshot_id);
+        let final_dir = self.snapshots.root.join(&id);
         if final_dir.exists() {
-            bail!("snapshot already exists: {snapshot_id}");
+            bail!("snapshot already exists: {id}");
         }
         let staging = Builder::new()
             .prefix(".rz-")
             .tempdir_in(&self.snapshots.root)?;
         fs::create_dir(staging.path().join("scrollback"))?;
-        let snapshot = self.capture_snapshot(
-            &options,
-            target_window_id.as_deref(),
-            &timestamp,
-            &snapshot_id,
-            staging.path(),
-            &final_dir,
-        )?;
-        Ok(SnapshotEntry::saved(final_dir, snapshot))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn capture_snapshot(
-        &self,
-        options: &SaveOptions,
-        target_window_id: Option<&str>,
-        timestamp: &str,
-        snapshot_id: &str,
-        staging_dir: &Path,
-        final_dir: &Path,
-    ) -> Result<Snapshot> {
         let mut rows = ghostty::capture(
             &self.capture_script,
             options.capture_scrollback,
-            target_window_id,
+            window_id.as_deref(),
         )?;
-        if rows.is_empty() {
-            if let Some(window_id) = target_window_id {
-                bail!("Ghostty window {window_id:?} is no longer available");
-            }
-            bail!("Ghostty has no restorable terminal surfaces");
-        }
-        let captured = rows
-            .iter()
-            .filter_map(|row| row.tty.strip_prefix("/dev/"))
-            .map(str::to_owned)
-            .collect::<HashSet<_>>();
-        if captured.is_empty() {
-            bail!("No terminal TTYs available. Saving requires Ghostty 1.4 or newer.");
-        }
-        // Reserve threads in other windows even for a single-window snapshot.
-        let all_ttys = target_window_id
-            .map(|_| ghostty::terminal_ttys())
-            .transpose()?;
-        let (process_sessions, discovery_warnings) = agents::running_sessions(
-            &self.home,
-            all_ttys.as_ref().unwrap_or(&captured),
-            Some(&captured),
-        )?;
-        let (assignments, mut warnings) =
-            agents::assign_sessions(&rows, &process_sessions, target_window_id.is_none());
-        if captured.len() != rows.len() {
-            warnings.push(
-                "Some panes do not have a unique terminal TTY. Their agents cannot resume.".into(),
-            );
-        }
-        warnings.extend(discovery_warnings);
-        if rows.iter().any(|row| !row.has_geometry()) {
-            warnings.push(
-                "window geometry unavailable; grant your shell Accessibility permission".into(),
-            );
-        }
-        let mut scrollback_bytes = 0;
-        let mut scrollback_stored_bytes = 0;
-        for row in &mut rows {
-            if let Some(session) = assignments.get(&row.terminal_id) {
-                row.agent_session = Some(session.clone());
-                if session.agent == Agent::Pi || row.working_directory.as_os_str().is_empty() {
-                    row.working_directory = session.cwd.clone();
-                }
-            }
-            let Some(source) = row.scrollback_path.as_deref().filter(|path| path.is_file()) else {
-                continue;
-            };
-            if source.metadata()?.len() == 0 {
-                continue;
-            }
-            let relative = format!(
-                "scrollback/window-{:02}-tab-{:02}-terminal-{:02}.txt.lz4",
-                row.window_index, row.tab_index, row.terminal_index
-            );
-            let destination = staging_dir.join(&relative);
-            scrollback_bytes += storage::compress_scrollback(source, &destination)?;
-            scrollback_stored_bytes += destination.metadata()?.len();
-            row.scrollback_file = Some(relative);
-        }
-        let mut detected_sessions = if target_window_id.is_some() {
-            assignments.into_values().collect::<Vec<_>>()
-        } else {
-            process_sessions
-        };
-        detected_sessions.sort_by_key(|session| (session.agent, session.tty.clone()));
-        detected_sessions.dedup_by_key(|session| session.key());
-        let mut snapshot = ghostty::build_snapshot(ghostty::SnapshotInput {
-            name: &options.name,
-            id: snapshot_id,
+        let mut snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            id,
+            name: options.name,
             timestamp,
-            rows: &rows,
-            process_sessions: &detected_sessions,
-            warnings: warnings.clone(),
-            capture_scrollback: options.capture_scrollback,
-            target_window_id,
-            ghostty_version: ghostty::version()?,
-        });
-        if options.capture_scrollback {
-            snapshot.scrollback_bytes = Some(scrollback_bytes);
-            snapshot.scrollback_stored_bytes = Some(scrollback_stored_bytes);
-        }
-        storage::write_json(&staging_dir.join("state.json"), &snapshot)?;
-        fs::rename(staging_dir, final_dir)?;
-
-        Ok(snapshot)
+            ghostty_version,
+            rz_version: env!("CARGO_PKG_VERSION").into(),
+            scrollback_captured: options.capture_scrollback,
+            scope: window_id.map_or(Scope::AllWindows, |window_id| Scope::Window { window_id }),
+            terminals_count: rows.len(),
+            limitations: vec![
+                "Pane bounds are restored for the saved window size; macOS window constraints can limit an exact match."
+                    .into(),
+                if options.capture_scrollback {
+                    "Scrollback restores as plain text output, without original styling or interactive state."
+                        .into()
+                } else {
+                    "Scrollback was intentionally skipped for this fast snapshot.".into()
+                },
+                "Only Codex, Amp, Claude, and Pi sessions are resumed; arbitrary child processes are not reconstructible."
+                    .into(),
+            ],
+            ..Default::default()
+        };
+        snapshot.capture_windows(&mut rows, &self.home, staging.path())?;
+        snapshot.saved_at = Local::now().to_rfc3339();
+        storage::write_json(&staging.path().join("state.json"), &snapshot)?;
+        fs::rename(staging.path(), &final_dir)?;
+        Ok(SnapshotEntry::saved(final_dir, snapshot))
     }
 
     fn print_saved(&self, entry: &SnapshotEntry) -> Result<()> {
@@ -459,6 +380,92 @@ impl App {
                 .map(|warning| ui::labeled("WARNING", warning)),
         );
         ui::print_box("SNAPSHOTS CLEANED", &lines);
+        Ok(())
+    }
+}
+
+impl Snapshot {
+    fn capture_windows(
+        &mut self,
+        rows: &mut [CaptureRow],
+        home: &Path,
+        staging_dir: &Path,
+    ) -> Result<()> {
+        let captured = rows
+            .iter()
+            .filter_map(|row| row.tty.strip_prefix("/dev/"))
+            .map(str::to_owned)
+            .collect::<HashSet<_>>();
+        if captured.is_empty() {
+            bail!("No terminal TTYs available. Saving requires Ghostty 1.4 or newer.");
+        }
+        // Reserve threads in other windows even for a single-window snapshot.
+        let all_ttys = match self.scope {
+            Scope::Window { .. } => Some(ghostty::terminal_ttys()?),
+            Scope::AllWindows => None,
+        };
+        let (mut sessions, discovery_warnings) = agents::running_sessions(
+            home,
+            all_ttys.as_ref().unwrap_or(&captured),
+            Some(&captured),
+        )?;
+        self.capture_scrollback(rows, staging_dir)?;
+        let (assignments, mut warnings) =
+            agents::assign_sessions(rows, &sessions, all_ttys.is_none());
+        if captured.len() != rows.len() {
+            warnings.push(
+                "Some panes do not have a unique terminal TTY. Their agents cannot resume.".into(),
+            );
+        }
+        warnings.extend(discovery_warnings);
+        if rows.iter().any(|row| !row.has_geometry()) {
+            warnings.push(
+                "window geometry unavailable; grant your shell Accessibility permission".into(),
+            );
+        }
+        self.windows = ghostty::windows(rows, &assignments, &mut warnings);
+        self.tabs_count = self.tabs().count();
+        self.warnings = warnings;
+        if all_ttys.is_some() {
+            let matched = assignments.values().map(|s| s.pid).collect::<HashSet<_>>();
+            sessions.retain(|s| matched.contains(&s.pid));
+        }
+        sessions.sort_by(|a, b| (a.agent, &a.tty).cmp(&(b.agent, &b.tty)));
+        sessions.dedup_by(|a, b| a.key() == b.key());
+        for session in sessions {
+            match session.agent {
+                Agent::Codex => self.detected_codex_sessions.push(session),
+                Agent::Amp => self.detected_amp_threads.push(session),
+                Agent::Claude => self.detected_claude_sessions.push(session),
+                Agent::Pi => self.detected_pi_sessions.push(session),
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_scrollback(&mut self, rows: &mut [CaptureRow], staging_dir: &Path) -> Result<()> {
+        let mut scrollback_bytes = 0;
+        let mut scrollback_stored_bytes = 0;
+        for row in rows {
+            let Some(source) = row.scrollback_path.as_deref().filter(|path| path.is_file()) else {
+                continue;
+            };
+            if source.metadata()?.len() == 0 {
+                continue;
+            }
+            let relative = format!(
+                "scrollback/window-{:02}-tab-{:02}-terminal-{:02}.txt.lz4",
+                row.window_index, row.tab_index, row.terminal_index
+            );
+            let destination = staging_dir.join(&relative);
+            scrollback_bytes += storage::compress_scrollback(source, &destination)?;
+            scrollback_stored_bytes += destination.metadata()?.len();
+            row.scrollback_file = Some(relative);
+        }
+        if self.scrollback_captured {
+            self.scrollback_bytes = Some(scrollback_bytes);
+            self.scrollback_stored_bytes = Some(scrollback_stored_bytes);
+        }
         Ok(())
     }
 }

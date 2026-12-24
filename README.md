@@ -137,14 +137,25 @@ snapshots older than seven days. Use `rz --clean 30d` for a 30-day cutoff.
 
 ## Development
 
-Build and test with Rust 1.88 or later and Node.js.
+[Spinel](https://github.com/matz/spinel/tree/2026.12.22.1) compiles the Ruby
+sources into one macOS executable. A small C adapter handles terminal width,
+the executable path and LZ4 scrollback. The binary includes the AppleScript
+files and the Pi extension.
+
+With the Xcode command line tools installed, run these commands from the
+repository root to build the compiler and `target/rz`.
 
 ```sh
-cargo build --release
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-node --test test/pi-session-tracker.test.mjs
+brew install lz4
+git clone --depth 1 --branch 2026.12.22.1 https://github.com/matz/spinel.git target/spinel
+make -C target/spinel deps
+make -C target/spinel -j4
+export SPINEL="$PWD/target/spinel/bin/spinel"
+make
 ```
+
+Run `make test` with Ruby, Minitest and Node.js. The CLI tests use temporary
+storage and a stand-in for Ghostty. Only the Pi extension tests use Node.js.
 
 ## License
 

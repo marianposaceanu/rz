@@ -17,10 +17,12 @@ use crate::{
     cli::{self, Command, RestoreOptions, SaveOptions},
     command,
     ghostty::{self, RestoreMode},
-    model::{Agent, AgentSession, CaptureRow, SNAPSHOT_VERSION, Scope, Snapshot},
+    model::{
+        Agent, AgentSession, CaptureRow, SNAPSHOT_VERSION, Scope, SessionRef, Snapshot, Terminal,
+    },
     pi, storage,
     store::{SnapshotEntry, SnapshotStore},
-    ui::{self, display_time},
+    ui::{self, display_time, labeled},
 };
 
 static NAME_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -88,8 +90,8 @@ impl App {
                 ui::print_box(
                     "PI SESSION SUPPORT",
                     &[
-                        ui::labeled("INSTALLED", path.to_string_lossy()),
-                        ui::labeled(
+                        labeled("INSTALLED", path.to_string_lossy()),
+                        labeled(
                             "NEXT",
                             "Run /reload in existing Pi terminals, or start Pi again.",
                         ),
@@ -163,39 +165,17 @@ impl App {
     }
 
     fn print_saved(&self, snapshot: &Snapshot, final_dir: &Path) -> Result<()> {
-        let mut lines = vec![
-            ui::labeled("SNAPSHOT", &snapshot.id),
-            ui::labeled(
-                "SCOPE",
-                match &snapshot.scope {
-                    Scope::Window { window_id } => format!("Ghostty window {window_id}"),
-                    Scope::AllWindows => "all Ghostty windows".into(),
-                },
-            ),
-            ui::labeled("LAYOUT", layout_summary(snapshot)),
-        ];
-        lines.extend(content_lines(snapshot));
-        lines.push(ui::labeled(
-            "SIZE",
-            format!(
-                "{} on disk",
-                storage::format_bytes(storage::usage(final_dir)?.allocated)
-            ),
-        ));
-        lines.push(ui::labeled(
+        let mut lines = vec![labeled("SNAPSHOT", &snapshot.id)];
+        lines.extend(summary_lines(snapshot, final_dir)?);
+        lines.push(labeled(
             "STORAGE",
             self.storage_summary(self.snapshots.entries()?.len())?,
         ));
         lines.push(String::new());
         lines.extend(saved_tab_lines(snapshot));
         lines.push(String::new());
-        lines.push(ui::labeled("LOCATION", final_dir.to_string_lossy()));
-        lines.extend(
-            snapshot
-                .warnings
-                .iter()
-                .map(|warning| ui::labeled("WARNING", warning)),
-        );
+        lines.push(labeled("LOCATION", final_dir.to_string_lossy()));
+        lines.extend(labeled_lines("WARNING", &snapshot.warnings));
         ui::print_box("WORKSPACE SAVED", &lines);
         Ok(())
     }
@@ -228,9 +208,9 @@ impl App {
         }
         let output = command::run("osascript", &["-e", &plan.script])?;
         let mut lines = vec![
-            ui::labeled("SNAPSHOT", &snapshot.id),
-            ui::labeled("LAYOUT", layout_summary(snapshot)),
-            ui::labeled(
+            labeled("SNAPSHOT", &snapshot.id),
+            labeled("LAYOUT", layout_summary(snapshot)),
+            labeled(
                 "STATUS",
                 if options.close_existing {
                     "Restored; previous Ghostty window(s) scheduled to close"
@@ -240,7 +220,7 @@ impl App {
             ),
         ];
         for duplicate in plan.duplicates {
-            lines.push(ui::labeled(
+            lines.push(labeled(
                 "WARNING",
                 format!(
                     "{} {} already running; opened a shell: {}",
@@ -251,7 +231,7 @@ impl App {
             ));
         }
         if !output.is_empty() {
-            lines.push(ui::labeled("WARNING", output));
+            lines.push(labeled("WARNING", output));
         }
         ui::print_box("WORKSPACE RESTORED", &lines);
         Ok(())
@@ -264,7 +244,7 @@ impl App {
                 "SAVED WORKSPACES",
                 &[
                     "No snapshots found.".into(),
-                    ui::labeled("LOCATION", self.snapshots.root.to_string_lossy()),
+                    labeled("LOCATION", self.snapshots.root.to_string_lossy()),
                 ],
             );
             return Ok(());
@@ -279,7 +259,7 @@ impl App {
             return print_snapshot_details(number, directory);
         }
         let mut lines = vec![
-            ui::labeled("STORAGE", self.storage_summary(snapshots.len())?),
+            labeled("STORAGE", self.storage_summary(snapshots.len())?),
             String::new(),
         ];
         for (index, directory) in snapshots.iter().rev().enumerate() {
@@ -291,7 +271,10 @@ impl App {
                 layout_summary(snapshot),
                 storage::format_bytes(storage::usage(&directory.path)?.allocated),
             ));
-            lines.push(format!("    {}", session_summary(snapshot)));
+            lines.push(format!(
+                "    {}",
+                session_summary(snapshot.sessions(), true)
+            ));
             if !snapshot.warnings.is_empty() {
                 lines.push(format!(
                     "    {} warning(s); inspect with rz --list {}",
@@ -302,10 +285,7 @@ impl App {
             lines.push(String::new());
         }
         lines.push(String::new());
-        lines.push(ui::labeled(
-            "LOCATION",
-            self.snapshots.root.to_string_lossy(),
-        ));
+        lines.push(labeled("LOCATION", self.snapshots.root.to_string_lossy()));
         ui::print_box("SAVED WORKSPACES", &lines);
         Ok(())
     }
@@ -342,24 +322,20 @@ impl App {
                         continue;
                     }
                     let time = display_time(&saved.to_rfc3339());
-                    items.push(ui::labeled(item_label, format!("{id}  |  {time}")));
+                    items.push(labeled(item_label, format!("{id}  |  {time}")));
                 }
                 Err(error) => warnings.push(format!("kept {id}: {error}")),
             }
         }
         let mut lines = vec![
-            ui::labeled("OLDER THAN", human_duration(age_seconds)),
-            ui::labeled("CUTOFF", cutoff.to_rfc3339()),
-            ui::labeled(count_label, format!("{} snapshot(s)", items.len())),
-            ui::labeled("KEPT", format!("{kept} newer snapshot(s)")),
-            ui::labeled("LOCATION", self.snapshots.root.to_string_lossy()),
+            labeled("OLDER THAN", human_duration(age_seconds)),
+            labeled("CUTOFF", cutoff.to_rfc3339()),
+            labeled(count_label, format!("{} snapshot(s)", items.len())),
+            labeled("KEPT", format!("{kept} newer snapshot(s)")),
+            labeled("LOCATION", self.snapshots.root.to_string_lossy()),
         ];
         lines.extend(items);
-        lines.extend(
-            warnings
-                .iter()
-                .map(|warning| ui::labeled("WARNING", warning)),
-        );
+        lines.extend(labeled_lines("WARNING", &warnings));
         ui::print_box(title, &lines);
         Ok(())
     }
@@ -479,37 +455,14 @@ fn print_snapshot_details(number: usize, entry: &SnapshotEntry) -> Result<()> {
     let snapshot = entry.snapshot()?;
     let directory = &entry.path;
     validate_snapshot(snapshot)?;
-    let scope = match &snapshot.scope {
-        Scope::Window { window_id } => format!("Ghostty window {window_id}"),
-        Scope::AllWindows => "all Ghostty windows".into(),
-    };
     let mut lines = vec![
-        ui::labeled("NUMBER", format!("{number:02}")),
-        ui::labeled("SNAPSHOT", &snapshot.id),
-        ui::labeled(
-            "SAVED",
-            format!(
-                "{}  |  Ghostty {}",
-                display_time(&snapshot.saved_at),
-                snapshot.ghostty_version
-            ),
-        ),
-        ui::labeled("SCOPE", scope),
-        ui::labeled("LAYOUT", layout_summary(snapshot)),
+        labeled("NUMBER", format!("{number:02}")),
+        labeled("SNAPSHOT", &snapshot.id),
+        saved_line(snapshot),
     ];
-    lines.extend(content_lines(snapshot));
-    lines.push(ui::labeled(
-        "SIZE",
-        format!(
-            "{} on disk",
-            storage::format_bytes(storage::usage(directory)?.allocated)
-        ),
-    ));
+    lines.extend(summary_lines(snapshot, directory)?);
     if !snapshot.rz_version.is_empty() {
-        lines.push(ui::labeled(
-            "SAVED BY",
-            format!("rz {}", snapshot.rz_version),
-        ));
+        lines.push(labeled("SAVED BY", format!("rz {}", snapshot.rz_version)));
     }
     lines.push(String::new());
     for (window_offset, window) in snapshot.windows.iter().enumerate() {
@@ -524,7 +477,7 @@ fn print_snapshot_details(number: usize, entry: &SnapshotEntry) -> Result<()> {
         if let Some(position) = window.position {
             summary.push_str(&format!(" at {},{}", position.x, position.y));
         }
-        lines.push(ui::labeled("WINDOW", summary));
+        lines.push(labeled("WINDOW", summary));
         for tab in &window.tabs {
             let mut summary = format!(
                 "{}.{}  {}  |  {}",
@@ -539,7 +492,7 @@ fn print_snapshot_details(number: usize, entry: &SnapshotEntry) -> Result<()> {
             if tab.selected {
                 summary.push_str("  |  selected");
             }
-            lines.push(ui::labeled("TAB", summary));
+            lines.push(labeled("TAB", summary));
             for terminal in &tab.terminals {
                 let mut attributes = Vec::new();
                 if terminal.focused {
@@ -558,12 +511,12 @@ fn print_snapshot_details(number: usize, entry: &SnapshotEntry) -> Result<()> {
                 if !attributes.is_empty() {
                     summary.push_str(&format!("  |  {}", attributes.join(", ")));
                 }
-                lines.push(ui::labeled("TERM", summary));
+                lines.push(labeled("TERM", summary));
                 if !terminal.working_directory.is_empty() {
-                    lines.push(ui::labeled("CWD", &terminal.working_directory));
+                    lines.push(labeled("CWD", &terminal.working_directory));
                 }
                 if let Some(frame) = terminal.frame {
-                    lines.push(ui::labeled(
+                    lines.push(labeled(
                         "BOUNDS",
                         format!(
                             "{}x{} at {},{}",
@@ -572,7 +525,7 @@ fn print_snapshot_details(number: usize, entry: &SnapshotEntry) -> Result<()> {
                     ));
                 }
                 if let Some(session) = terminal.session() {
-                    lines.push(ui::labeled(
+                    lines.push(labeled(
                         &session.agent.label().to_ascii_uppercase(),
                         session.id,
                     ));
@@ -580,32 +533,20 @@ fn print_snapshot_details(number: usize, entry: &SnapshotEntry) -> Result<()> {
             }
         }
     }
-    lines.extend(
-        snapshot
-            .warnings
-            .iter()
-            .map(|warning| ui::labeled("WARNING", warning)),
-    );
+    lines.extend(labeled_lines("WARNING", &snapshot.warnings));
     lines.push(String::new());
-    lines.push(ui::labeled("LOCATION", directory.to_string_lossy()));
+    lines.push(labeled("LOCATION", directory.to_string_lossy()));
     ui::print_box("WORKSPACE DETAILS", &lines);
     Ok(())
 }
 
 fn print_restore_preview(snapshot: &Snapshot, directory: &Path, close_existing: bool) {
     let mut lines = vec![
-        ui::labeled("STATUS", "Dry run - Ghostty will not be changed"),
-        ui::labeled("SNAPSHOT", &snapshot.id),
-        ui::labeled(
-            "SAVED",
-            format!(
-                "{}  |  Ghostty {}",
-                display_time(&snapshot.saved_at),
-                snapshot.ghostty_version
-            ),
-        ),
-        ui::labeled("LAYOUT", layout_summary(snapshot)),
-        ui::labeled(
+        labeled("STATUS", "Dry run - Ghostty will not be changed"),
+        labeled("SNAPSHOT", &snapshot.id),
+        saved_line(snapshot),
+        labeled("LAYOUT", layout_summary(snapshot)),
+        labeled(
             "WINDOWS",
             if close_existing {
                 "Existing Ghostty windows will close after restore"
@@ -624,23 +565,40 @@ fn print_restore_preview(snapshot: &Snapshot, directory: &Path, close_existing: 
         } else {
             counted(sessions.len(), agent.unit())
         };
-        lines.push(ui::labeled(&agent.label().to_ascii_uppercase(), count));
-        lines.extend(sessions.iter().map(|session| ui::labeled("", session.id)));
+        lines.push(labeled(&agent.label().to_ascii_uppercase(), count));
+        lines.extend(sessions.iter().map(|session| labeled("", session.id)));
     }
-    lines.push(ui::labeled("LOCATION", directory.to_string_lossy()));
-    lines.extend(
-        snapshot
-            .warnings
-            .iter()
-            .map(|warning| ui::labeled("WARNING", warning)),
-    );
-    lines.extend(
-        snapshot
-            .limitations
-            .iter()
-            .map(|note| ui::labeled("NOTE", note)),
-    );
+    lines.push(labeled("LOCATION", directory.to_string_lossy()));
+    lines.extend(labeled_lines("WARNING", &snapshot.warnings));
+    lines.extend(labeled_lines("NOTE", &snapshot.limitations));
     ui::print_box("RESTORE PREVIEW", &lines);
+}
+
+fn labeled_lines<'a>(label: &'a str, values: &'a [String]) -> impl Iterator<Item = String> + 'a {
+    values.iter().map(move |value| labeled(label, value))
+}
+
+fn saved_line(snapshot: &Snapshot) -> String {
+    let time = display_time(&snapshot.saved_at);
+    labeled(
+        "SAVED",
+        format!("{time}  |  Ghostty {}", snapshot.ghostty_version),
+    )
+}
+
+fn summary_lines(snapshot: &Snapshot, directory: &Path) -> Result<[String; 5]> {
+    let scope = match &snapshot.scope {
+        Scope::Window { window_id } => format!("Ghostty window {window_id}"),
+        Scope::AllWindows => "all Ghostty windows".into(),
+    };
+    let size = storage::format_bytes(storage::usage(directory)?.allocated);
+    Ok([
+        labeled("SCOPE", scope),
+        labeled("LAYOUT", layout_summary(snapshot)),
+        labeled("SESSIONS", session_summary(snapshot.sessions(), true)),
+        labeled("SCROLLBACK", scrollback_summary(snapshot)),
+        labeled("SIZE", format!("{size} on disk")),
+    ])
 }
 
 fn layout_summary(snapshot: &Snapshot) -> String {
@@ -656,36 +614,18 @@ fn saved_tab_lines(snapshot: &Snapshot) -> Vec<String> {
     let mut lines = Vec::new();
     for window in &snapshot.windows {
         for tab in &window.tabs {
-            lines.push(ui::labeled(
+            lines.push(labeled(
                 &format!("TAB {}.{}", window.index, tab.index),
                 untitled(&tab.name),
             ));
-            let agents = Agent::ALL
-                .into_iter()
-                .filter_map(|agent| {
-                    let count = tab
-                        .terminals
-                        .iter()
-                        .filter(|terminal| {
-                            terminal
-                                .session()
-                                .is_some_and(|session| session.agent == agent)
-                        })
-                        .count();
-                    (count > 0).then(|| format!("{} {count}", agent.label()))
-                })
-                .collect::<Vec<_>>();
-            let sessions = if agents.is_empty() {
-                "no saved agent sessions".into()
-            } else {
-                agents.join(", ")
-            };
+            let sessions =
+                session_summary(tab.terminals.iter().filter_map(Terminal::session), false);
             let layout = tab
                 .layout
                 .as_ref()
                 .map(|layout| format!(" | {}", layout.description()))
                 .unwrap_or_default();
-            lines.push(ui::labeled(
+            lines.push(labeled(
                 "",
                 format!(
                     "{}{layout} | {sessions}",
@@ -701,20 +641,34 @@ fn counted(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
-fn session_summary(snapshot: &Snapshot) -> String {
-    snapshot
-        .agent_counts()
-        .map(|(agent, count)| format!("{} {count}", agent.label()))
-        .collect::<Vec<_>>()
-        .join(" | ")
+fn session_summary<'a>(
+    sessions: impl Iterator<Item = SessionRef<'a>>,
+    include_empty: bool,
+) -> String {
+    let mut counts = [0; Agent::ALL.len()];
+    for session in sessions {
+        counts[session.agent as usize] += 1;
+    }
+    let parts = Agent::ALL
+        .into_iter()
+        .filter_map(|agent| {
+            let count = counts[agent as usize];
+            (include_empty || count > 0).then(|| format!("{} {count}", agent.label()))
+        })
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        "no saved agent sessions".into()
+    } else {
+        parts.join(if include_empty { " | " } else { ", " })
+    }
 }
 
-fn content_lines(snapshot: &Snapshot) -> Vec<String> {
+fn scrollback_summary(snapshot: &Snapshot) -> String {
     let files = snapshot
         .terminals()
         .filter(|terminal| terminal.scrollback_file.is_some())
         .count();
-    let scrollback = if !snapshot.scrollback_captured {
+    if !snapshot.scrollback_captured {
         "skipped".into()
     } else if files == 0 {
         "none".into()
@@ -739,11 +693,7 @@ fn content_lines(snapshot: &Snapshot) -> Vec<String> {
         )
     } else {
         format!("{} | plain text", counted(files, "file"))
-    };
-    vec![
-        ui::labeled("SESSIONS", session_summary(snapshot)),
-        ui::labeled("SCROLLBACK", scrollback),
-    ]
+    }
 }
 
 fn human_duration(seconds: u64) -> String {
@@ -806,9 +756,9 @@ mod tests {
         snapshot.scrollback_bytes = Some(1_000_000);
         snapshot.scrollback_stored_bytes = Some(1_000);
         snapshot.windows[0].tabs[0].terminals[0].scrollback_file = Some("history.txt.lz4".into());
-        let lines = content_lines(&snapshot);
-        assert!(lines[0].contains("Codex 0 | Amp 0 | Claude 0 | Pi 0"));
-        assert!(lines[1].contains("99.9% smaller"));
+        let lines = summary_lines(&snapshot, temp.path()).unwrap();
+        assert!(lines[2].contains("Codex 0 | Amp 0 | Claude 0 | Pi 0"));
+        assert!(lines[3].contains("99.9% smaller"));
         assert!(lines.iter().all(|line| line.chars().count() <= 88));
     }
 

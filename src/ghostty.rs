@@ -608,10 +608,9 @@ fn restore_command(
             commands.push(match session.agent {
                 Agent::Amp => format!("exec {binary} threads continue {id}"),
                 Agent::Claude => format!("exec {binary} --resume {id}"),
-                // Skip the interactive update popup during workspace restoration only.
-                Agent::Codex => {
-                    format!("exec {binary} -c check_for_update_on_startup=false resume {id}")
-                }
+                // A -c override makes Codex bypass its shared server, which can
+                // still own the conversation after Ghostty quits.
+                Agent::Codex => format!("exec {binary} resume {id}"),
                 Agent::Pi => match terminal.pi_session_file.as_deref() {
                     Some(file) => {
                         let file = shell_quote(file);
@@ -821,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_codex_without_the_startup_update_prompt() {
+    fn restores_codex_without_overrides_that_bypass_the_shared_server() {
         let mut terminal = terminal();
         terminal.amp_thread_id = None;
         let id = "019f7eb7-dc72-75b3-b042-91599cdd90ac";
@@ -835,8 +834,10 @@ mod tests {
             Path::new("/Users/me/project"),
             None,
         );
-        assert!(command.contains(" -c check_for_update_on_startup=false resume "));
+        assert!(command.contains(" resume "));
         assert!(command.contains(id));
+        assert!(!command.contains(" -c "));
+        assert!(!command.contains(" --config "));
         assert!(duplicates.is_empty());
 
         let running = HashSet::from([terminal.session().unwrap().key()]);
@@ -849,7 +850,7 @@ mod tests {
             None,
         );
         assert!(command.contains("Codex session already running"));
-        assert!(!command.contains("check_for_update_on_startup"));
+        assert!(!command.contains(" resume "));
         assert_eq!(duplicates.len(), 1);
     }
 

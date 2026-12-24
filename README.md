@@ -134,8 +134,14 @@ When a terminal is running Codex, [Amp](https://ampcode.com/), Claude Code, or [
 thread, `claude --resume` for a Claude Code session, and `pi --session` with the
 exact saved session file for Pi. If the same session is
 still running during an additive restore, `rz` opens a plain shell instead of
-starting a duplicate. Restored Codex sessions skip the startup update prompt
-for that invocation, without changing the user's Codex configuration.
+starting a duplicate.
+
+`rz` runs `codex resume <id>` without configuration overrides so Codex can
+reconnect to its shared server. That server can keep conversations open briefly
+after Ghostty quits. If Codex says a conversation is open in another app, check
+for another active client. If the previous client just quit, wait for the server
+to release the conversation and press `r` in the affected pane. To skip startup
+update prompts, set `check_for_update_on_startup = false` in `~/.codex/config.toml`.
 
 Only interactive terminal CLIs are detected. Codex conversations are looked up in
 `~/.codex/state_*.sqlite` and matched to the running TUIs as a set. Recent Codex
